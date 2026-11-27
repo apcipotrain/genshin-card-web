@@ -6,6 +6,7 @@ import { DamageSystem } from '../src/core/DamageSystem';
 import { DeckManager } from '../src/core/DeckManager';
 import { EventBus } from '../src/core/EventBus';
 import { GameFlowController } from '../src/core/GameFlowController';
+import { SkillManager } from '../src/core/skills/SkillManager';
 import { createPlayer } from '../src/core/Player';
 import { createCard } from '../src/core/Card';
 import { CARD_DATA } from '../src/data/CardData';
@@ -270,4 +271,140 @@ test('a winning ZhanBa Slash discards its two physical cards exactly once', asyn
   assert.deepEqual(deck.discardPile, physicalCards);
   assert.equal(deck.discardPile.some(card => card.isVirtual), false);
   assert.equal(source.equipZone[EquipmentType.Weapon]?.name, '丈八蛇矛');
+});
+
+function targetingGame(heroId = 'albedo') {
+  const players = Array.from({ length: 5 }, (_, id) =>
+    createPlayer(id, `玩家${id}`, id === 0 ? heroId : 'albedo', `角色${id}`, GenderType.None, 5));
+  const prompts: Array<{ reason: string; targets: number[] }> = [];
+  const replies: Array<number | null> = [];
+  const driver = {
+    async promptTarget(_state: PlayerState, targets: number[], reason: string) {
+      prompts.push({ reason, targets: [...targets] });
+      return replies.shift() ?? null;
+    },
+    async promptResponse() { return null; },
+    async promptNullification() { return false; },
+    async promptIronChainMode() { return 'chain'; },
+    async promptShowCard() { return 0; },
+  } as IPlayerDriver;
+  const drivers = new Map(players.map(player => [player.id, driver]));
+  const bus = new EventBus();
+  const deck = new DeckManager(bus);
+  const damage = new DamageSystem(deck, bus, drivers, players);
+  const equip = new EquipEffectManager(deck, bus, damage, drivers, players);
+  const effects = new CardEffectManager(deck, bus, damage, equip, drivers, players);
+  const skills = new SkillManager(deck, bus, damage, drivers, players);
+  effects.skillManager = skills as any;
+  damage.skillManager = skills as any;
+  const card = (name: string) => createCard(CARD_DATA.find(data => data.Name === name)!);
+  return { players, source: players[0], effects, skills, bus, prompts, replies, card };
+}
+
+test('Slash target preview is side-effect free and uses the same range and immunity checks as resolution', async () => {
+  const game = targetingGame();
+  const slash = game.card('杀');
+  game.source.handCards = [slash, game.card('闪')];
+  game.players[1].heroId = 'raiden';
+  const logs: unknown[] = [];
+  game.bus.on(GameEvent.Log, event => logs.push(event.data));
+
+  const plan = game.effects.getPlayTargetPlan(slash, game.source)!;
+  assert.deepEqual(plan.steps, [{ reason: '杀', validTargets: [4] }]);
+  assert.deepEqual(game.source.handCards, [slash, game.source.handCards[1]]);
+  assert.deepEqual(logs, []);
+  assert.equal(game.source.slashUsedCount, 0);
+
+  game.source.handCards.shift();
+  game.replies.push(4);
+  assert.equal(await game.effects.handleActivePlay(slash, game.source), true);
+  assert.deepEqual(game.prompts[0], { reason: plan.steps[0].reason, targets: plan.steps[0].validTargets });
+  assert.equal(game.players[4].hp, 4);
+  assert.equal(game.players[1].hp, 5);
+});
+
+test('target plans preserve delayed-trick, horse and transformation restrictions', () => {
+  const game = targetingGame('nilou');
+  game.skills.getData(0).nilouStance = '水月';
+  const red = game.card('桃');
+  game.source.handCards = [red];
+  assert.equal(game.effects.getPlayTargetPlans(game.source)[red.id].playable, true);
+  game.source.slashUsedCount = 1;
+  assert.equal(game.effects.getPlayTargetPlans(game.source)[red.id].playable, false);
+  game.source.slashUsedCount = 0;
+  assert.equal(game.effects.getPlayTargetPlan(red, game.source)?.steps[0].reason, '桃');
+  assert.deepEqual(game.effects.getPlayTargetPlan(red, game.source)?.steps[0].validTargets, [1, 4]);
+
+  game.source.heroId = 'clorinde';
+  Object.assign(game.skills.getData(0), { clorindeDuelUsed: true, clorindeDuelValue: 1 });
+  assert.equal(game.effects.getPlayTargetPlan(red, game.source)?.steps[0].reason, '决斗');
+  game.source.heroId = 'albedo';
+  const famine = game.card('兵粮寸断');
+  game.players[1].judgeZone.push(famine);
+  game.players[4].equipZone[EquipmentType.DefensiveHorse] = game.card('的卢');
+  assert.deepEqual(game.effects.getPlayTargetPlan(famine, game.source)?.steps[0].validTargets, []);
+  game.source.equipZone[EquipmentType.OffensiveHorse] = game.card('赤兔');
+  assert.deepEqual(game.effects.getPlayTargetPlan(famine, game.source)?.steps[0].validTargets, [2, 3, 4]);
+
+  game.source.heroId = 'varka';
+  game.source.equipZone[EquipmentType.OffensiveHorse] = null;
+  (game.skills as any).currentTurnPlayerId = game.source.id;
+  game.skills.getData(0).varkaLetterTarget = 2;
+  assert.deepEqual(game.effects.getPlayTargetPlan(game.card('杀'), game.source)?.steps[0].validTargets, [1, 2]);
+});
+
+for (const heroId of ['albedo', 'kaeya']) {
+  test(`${heroId === 'kaeya' ? 'Cavalry' : 'Fang Tian'} preview and execution keep selected targets and stop optional choices`, async () => {
+    const game = targetingGame(heroId);
+    const slash = game.card('杀');
+    game.source.handCards = [slash];
+    game.source.equipZone[EquipmentType.Weapon] = game.card('方天画戟');
+    const plan = game.effects.getPlayTargetPlan(slash, game.source)!;
+    assert.equal(plan.mode, 'multi');
+    assert.equal(plan.steps.length, heroId === 'kaeya' ? 4 : 3);
+    assert.equal(plan.steps[0].optional, false);
+    assert.equal(plan.steps[1].optional, true);
+    game.source.handCards = [];
+    game.replies.push(2, 4, null);
+
+    assert.equal(await game.effects.handleActivePlay(slash, game.source), true);
+    assert.deepEqual(game.prompts.map(prompt => prompt.reason), plan.steps.slice(0, 3).map(step => step.reason));
+    assert.equal(game.players[1].hp, 5);
+    assert.equal(game.players[2].hp, heroId === 'kaeya' ? 3 : 4);
+    assert.equal(game.players[4].hp, heroId === 'kaeya' ? 3 : 4);
+  });
+}
+
+test('borrowed-weapon and chain plans agree with their dependent target prompts', async () => {
+  const game = targetingGame();
+  const borrow = game.card('借刀杀人');
+  game.players[1].equipZone[EquipmentType.Weapon] = game.card('寒冰剑');
+  const borrowPlan = game.effects.getPlayTargetPlan(borrow, game.source)!;
+  game.replies.push(1, 3);
+  assert.equal(await game.effects.handleActivePlay(borrow, game.source), true);
+  assert.deepEqual(game.prompts[0].targets, borrowPlan.steps[0].validTargets);
+  assert.deepEqual(game.prompts[1].targets, borrowPlan.dependentTargets![1]);
+  assert.equal(game.source.handCards[0].name, '寒冰剑');
+
+  game.prompts.length = 0;
+  const chain = game.card('铁索连环');
+  const chainPlan = game.effects.getPlayTargetPlan(chain, game.source)!;
+  game.replies.push(0, 4);
+  assert.equal(await game.effects.handleActivePlay(chain, game.source), true);
+  assert.deepEqual(game.prompts[0].targets, chainPlan.steps[0].validTargets);
+  assert.deepEqual(game.prompts[1].targets, chainPlan.steps[1].validTargets.filter(id => id !== 0));
+  assert.equal(game.source.isChained, true);
+  assert.equal(game.players[4].isChained, true);
+  assert.equal(game.players[1].isChained, false);
+});
+
+test('human Fire Attack can target another player with a hand without an AI enemy classifier', async () => {
+  const game = targetingGame();
+  game.players[2].handCards = [game.card('闪')];
+  const fire = game.card('火攻');
+  const plan = game.effects.getPlayTargetPlan(fire, game.source)!;
+  assert.deepEqual(plan.steps[0].validTargets, [2]);
+  game.replies.push(2);
+  assert.equal(await game.effects.handleActivePlay(fire, game.source), true);
+  assert.deepEqual(game.prompts[0].targets, plan.steps[0].validTargets);
 });

@@ -49,7 +49,7 @@ function fakePage(timeoutMs = 5000) {
     getInteractionTimeoutMs: () => timeoutMs,
     highlightNullifyCards() { this.highlighted++; },
     clearHighlights() {}, hidePrompt() {}, hideNullifyPassButton() {}, closeHeroInfoPopup() {},
-    showPrompt() {}, startPVPCountdown() {}, stopPVPCountdown() {},
+    showPrompt() {}, startPVPCountdown() {}, stopPVPCountdown() {}, setAvailablePlaySkills() {}, clearExpiredInteraction() {},
   };
   return { session, ui, driver: new HumanWebUIDriver(0, ui as any, session) };
 }
@@ -201,8 +201,8 @@ test('server expiry closes the matching prompt and stale replies do not reopen i
   const driver = new RemotePlayerDriver(0, socket as any, session);
   try {
     const pending = driver.promptYesNo('test');
-    assert.equal(prompt.timeoutSec, 10);
-    t.mock.timers.tick(10000);
+    assert.equal(prompt.timeoutSec, 15);
+    t.mock.timers.tick(15000);
     assert.equal(await pending, false);
     assert.deepEqual(closed, [prompt.requestId]);
     socket.emit('prompt_response', { requestId: prompt.requestId, result: true });
@@ -462,10 +462,12 @@ test('a stale response timeout does not close a newer response and immediate pas
     assert.equal(driver.getResolveKey('response'), true);
     driver.resolveResponse(null);
     assert.equal(await second, null);
+    const previousStarts = countdowns.filter(value => value === 'start').length;
     Object.assign(ui, { highlightResponseCards() { driver.resolveResponse(null); } });
     const immediate = driver.promptResponse(state, '闪', {} as any);
     assert.equal(await immediate, null);
-    assert.deepEqual(countdowns.slice(-2), ['start', 'stop']);
+    assert.equal(countdowns.filter(value => value === 'start').length, previousStarts);
+    assert.equal(countdowns.at(-1), 'stop');
   } finally { session.dispose(); }
 });
 

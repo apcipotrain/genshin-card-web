@@ -8,21 +8,21 @@ import { GameSession } from '../core/GameSession.js';
 
 /**
  * 为 AI Driver 的每个决策方法添加固定延迟。
- * PVE 模式：使用客户端的 globalAiDelayMs（可配 1.2s/1.6s 等）
- * PVP 模式：使用服务端固定延迟（默认 1200ms，匹配 1.2 秒中速设定）
+ * PVE 模式：动态读取设置缓存（默认 1.6 秒）
+ * PVP 模式：使用房间统一延迟（默认 1.6 秒）
  */
 export class DelayedAIDriver {
   readonly playerId: number;
   readonly isAutomated = true;
   private ai: AIDriver;
-  /** getter 函数：每次调用 delay() 时动态读取当前延迟值，PVE 模式下跟随 globalAiDelayMs 变化 */
+  /** 每次决策动态读取间隔，设置变化不需要重建驱动。 */
   private getDelayMs: () => number;
 
   /**
    * @param playerId 玩家ID
    * @param getDelayMs 返回延迟毫秒数的函数
-   *   - PVE: () => globalAiDelayMs（跟随UI设置动态变化）
-   *   - PVP: () => 1200（固定值）
+   *   - PVE: 从设置缓存读取（跟随 UI 设置动态变化）
+   *   - PVP: 返回房间统一值
    */
   constructor(playerId: number, getDelayMs: () => number, private session?: GameSession) {
     this.playerId = playerId;
@@ -100,9 +100,18 @@ export class DelayedAIDriver {
     await this.delay();
     return this.ai.promptYesNo(question);
   }
-  promptActiveSkill(state: PlayerState, availableSkills: { id: string; name: string; description: string }[], ctx: GameContextSnapshot): string | null {
-    // 同步调用，不需要delay（与其他AI方法不同，这是内部决策逻辑）
-    return this.ai.promptActiveSkill(state, availableSkills, ctx);
+  async promptActiveSkill(state: PlayerState, availableSkills: { id: string; name: string; description: string }[], ctx: GameContextSnapshot): Promise<string | null> {
+    const skillId = this.ai.promptActiveSkill(state, availableSkills, ctx);
+    if (skillId) await this.delay();
+    return skillId;
+  }
+  async promptMagicGuess(state: PlayerState, ctx: GameContextSnapshot): Promise<boolean> {
+    await this.delay();
+    return this.ai.promptMagicGuess(state, ctx);
+  }
+  async promptVentiFree(state: PlayerState): Promise<number> {
+    await this.delay();
+    return this.ai.promptVentiFree(state);
   }
   getNextBestCardIndex(state: PlayerState, ctx: GameContextSnapshot, excludeIds: Set<number>): number {
     return this.ai.getNextBestCardIndex(state, ctx, excludeIds);

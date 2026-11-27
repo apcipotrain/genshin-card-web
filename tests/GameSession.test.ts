@@ -18,6 +18,7 @@ import { EventBus } from '../src/core/EventBus';
 import { SkillManager } from '../src/core/skills/SkillManager';
 import { EquipmentType, Faction, GameEvent, GenderType, RoleType } from '../src/core/types';
 import { CARD_DATA } from '../src/data/CardData';
+import { GameFlowController } from '../src/core/GameFlowController';
 
 test('disposing a match cancels pending input and AI delay', async () => {
   const session = new GameSession();
@@ -76,6 +77,96 @@ class FakeSocket extends EventEmitter {
     return super.emit(event, ...args);
   }
 }
+
+test('a Lyney skill request runs on the shared play loop before normal card selection resumes', async () => {
+  const session = new GameSession();
+  const players = ['lyney', 'shenhe', 'jean'].map((heroId, id) =>
+    createPlayer(id, `玩家${id}`, heroId, heroId, GenderType.None, 4));
+  const [lyney, correct, wrong] = players;
+  correct.hp = wrong.hp = 3;
+  const bus = new EventBus();
+  const deck = new DeckManager(bus);
+  const placed = createCard(CARD_DATA.find(card => card.Name === '杀')!);
+  const retained = createCard(CARD_DATA.find(card => card.Name === '桃')!);
+  const reward = createCard(CARD_DATA.find(card => card.Name === '闪')!);
+  lyney.handCards = [placed, retained];
+  deck.drawPile = [reward];
+  const sockets = players.map(() => new FakeSocket());
+  const drivers = new Map(players.map(player =>
+    [player.id, new RemotePlayerDriver(player.id, sockets[player.id] as any, session)]));
+  const damage = new DamageSystem(deck, bus, drivers, players);
+  const equip = new EquipEffectManager(deck, bus, damage, drivers, players);
+  const effects = new CardEffectManager(deck, bus, damage, equip, drivers, players);
+  const manager = new SkillManager(deck, bus, damage, drivers, players);
+  damage.skillManager = manager as any;
+  effects.skillManager = manager as any;
+  manager.cardEffectManager = effects as any;
+  const flow = new GameFlowController(players, deck, bus, effects, damage, equip, drivers, session);
+  flow.skillManager = manager as any;
+  const order: string[] = [];
+  let playRequests = 0;
+  const reveals: Array<Record<string, unknown>> = [];
+  const normalPlays: unknown[] = [];
+  bus.on(GameEvent.CardRevealed, event => reveals.push(event.data));
+  bus.on(GameEvent.CardPlayed, event => normalPlays.push(event.data));
+  for (const [id, socket] of sockets.entries()) {
+    socket.on('prompt', prompt => {
+      order.push(`${id}:${prompt.type}`);
+      let result: unknown;
+      if (prompt.type === 'playCard') {
+        const available = prompt.data.ctx.activeSkills.map((skill: { id: string }) => skill.id);
+        if (playRequests++ === 0) {
+          assert.ok(available.includes('lyney_magic'));
+          result = { skillId: 'lyney_magic' };
+        } else {
+          assert.equal(available.includes('lyney_magic'), false);
+          result = -1;
+        }
+      } else if (prompt.type === 'selectCard') {
+        assert.match(prompt.data.title, /魔术/);
+        result = 0;
+      } else if (prompt.type === 'magicGuess') {
+        assert.equal(reveals.length, 1);
+        assert.equal(reveals[0].card, undefined);
+        result = id === correct.id;
+      } else if (prompt.type === 'target') {
+        assert.equal(prompt.data.reason, '魔术-将牌交给谁？');
+        result = correct.id;
+      } else {
+        assert.fail(`Unexpected prompt ${prompt.type}`);
+      }
+      queueMicrotask(() => socket.emit('prompt_response', { requestId: prompt.requestId, result }));
+    });
+  }
+  try {
+    await (flow as any).playPhase(lyney);
+    assert.deepEqual(order, ['0:playCard', '0:selectCard', '1:magicGuess', '2:magicGuess', '0:target', '0:playCard']);
+    assert.equal(correct.hp, 4);
+    assert.equal(wrong.hp, 2);
+    assert.deepEqual(lyney.handCards, [retained, reward]);
+    assert.deepEqual(correct.handCards, [placed]);
+    assert.equal(lyney.slashUsedCount, 0);
+    assert.deepEqual(normalPlays, []);
+    assert.equal(reveals[1].card, placed);
+    assert.equal(manager.getData(lyney.id).lyneyMagicUsed, true);
+  } finally { session.dispose(); }
+});
+
+test('cancelling the Lyney card selector keeps the original hand and the skill available', async () => {
+  const bus = new EventBus();
+  const deck = new DeckManager(bus);
+  const player = createPlayer(0, '林尼', 'lyney', '林尼', GenderType.Male, 4);
+  player.handCards = [createCard(CARD_DATA.find(card => card.Name === '杀')!)];
+  const original = [...player.handCards];
+  const drivers = new Map([[0, { playerId: 0, async promptSelectCard() { return -1; } } as any]]);
+  const damage = new DamageSystem(deck, bus, drivers, [player]);
+  const manager = new SkillManager(deck, bus, damage, drivers, [player]);
+  const context = { players: [player], currentPlayerId: 0, roundCount: 1, currentTurn: 1,
+    gameOverWinner: null, drawPileCount: 0, discardPileCount: 0 };
+  assert.equal(await manager.executeActiveSkill(player, 'lyney_magic', context), false);
+  assert.deepEqual(player.handCards, original);
+  assert.ok(manager.getActiveSkills(player, context).some(skill => skill.id === 'lyney_magic'));
+});
 
 test('PVP prompts hide opponents’ roles until their death is confirmed', async () => {
   const socket = new FakeSocket();
@@ -355,4 +446,46 @@ test('GameHost exposes the selected monarch region for PVP music', () => {
   );
   host.setMonarchPlayerId(6);
   assert.equal(host.getMonarchRegion(), '璃月');
+});
+
+
+test('a human skill that kills its actor does not reopen that actor play prompt', async () => {
+  const session = new GameSession();
+  const players = ['itto', 'shenhe', 'jean'].map((heroId, id) =>
+    createPlayer(id, 'Player' + id, heroId, heroId, GenderType.None, 4));
+  const [actor, ally, enemy] = players;
+  actor.hp = 1;
+  actor.faction = ally.faction = Faction.Ally;
+  enemy.faction = Faction.Enemy;
+  const bus = new EventBus();
+  const deck = new DeckManager(bus);
+  const socket = new FakeSocket();
+  const remote = new RemotePlayerDriver(actor.id, socket as any, session);
+  const drivers = new Map(players.map(player => [player.id,
+    player === actor ? remote : new AIDriver(player.id)]));
+  const damage = new DamageSystem(deck, bus, drivers, players);
+  const equip = new EquipEffectManager(deck, bus, damage, drivers, players);
+  const effects = new CardEffectManager(deck, bus, damage, equip, drivers, players);
+  const manager = new SkillManager(deck, bus, damage, drivers, players);
+  damage.skillManager = manager as any;
+  effects.skillManager = manager as any;
+  manager.cardEffectManager = effects as any;
+  const flow = new GameFlowController(players, deck, bus, effects, damage, equip, drivers, session);
+  flow.skillManager = manager as any;
+  let playRequests = 0;
+  socket.on('prompt', prompt => {
+    let result: unknown = null;
+    if (prompt.type === 'playCard') result = playRequests++ === 0 ? { skillId: 'ittou_redoni' } : -1;
+    else if (prompt.type === 'yesNo') result = true;
+    else assert.equal(prompt.type, 'response');
+    queueMicrotask(() => socket.emit('prompt_response', { requestId: prompt.requestId, result }));
+  });
+  try {
+    await (flow as any).playPhase(actor);
+    assert.equal(actor.isDead, true);
+    assert.equal(ally.isDead, false);
+    assert.equal(enemy.isDead, false);
+    assert.equal(flow.gameOverWinner, null);
+    assert.equal(playRequests, 1);
+  } finally { session.dispose(); }
 });

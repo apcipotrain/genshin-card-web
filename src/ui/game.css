@@ -84,11 +84,11 @@
   100% { transform: scale(1); }
 }
 
-/* ========== PVP 操作读条倒计时 ========== */
+/* ========== 操作读条倒计时（PVE/PVP共用） ========== */
 .pvp-countdown-bar {
   position: relative;
-  width: 160px;
-  height: 8px;
+  width: 108px;
+  height: 26px;
   background: rgba(255, 255, 255, 0.08);
   border-radius: 4px;
   overflow: hidden;
@@ -111,13 +111,16 @@
 }
 .pvp-countdown-text {
   position: absolute;
-  right: -36px;
+  right: 0;
+  left: 0;
   top: 50%;
   transform: translateY(-50%);
   font-size: 12px;
   font-weight: bold;
   color: var(--text-secondary);
   white-space: nowrap;
+  text-align: center;
+  text-shadow: 0 1px 2px #fff;
 }
 
 /* ========== 战场布局 ========== */
@@ -1838,64 +1841,78 @@
 /* 目标确认与出牌连线 */
 .target-beam,
 .card-target-beam {
+  --beam-tail: min(200px, 36%);
   position: fixed;
   pointer-events: none;
   height: 0;
   transform-origin: left center;
+  clip-path: inset(-28px -8px);
 }
 
 .target-beam { z-index: 150; }
-.card-target-beam { z-index: 180; animation: cardBeamFade 1.2s ease-out both; }
+.card-target-beam { z-index: 180; }
 
 .target-beam::before,
-.card-target-beam::before {
-  content: '';
-  position: absolute;
-  inset-inline: 0;
-  border-radius: 999px;
-}
-
-.target-beam::before {
-  top: -1px;
-  height: 2px;
-  background: linear-gradient(90deg, #61d8c84d, #b3fff0 54%, #ffdda0);
-  box-shadow: 0 0 0 1px #17343e66, 0 0 8px #5eeac488;
-}
-
-.card-target-beam::before {
-  top: -2px;
-  height: 4px;
-  background: linear-gradient(90deg, #62d5c6, #baffec 42%, #fff1bf 78%, #ffc57a);
-  box-shadow: 0 0 0 1px #17343e99, 0 0 10px #5ce7caa6, 0 0 20px #ffcc735c;
-}
-
+.card-target-beam::before,
+.target-beam::after,
 .card-target-beam::after {
   content: '';
   position: absolute;
-  top: -3px;
-  left: 0;
-  width: 22%;
-  height: 6px;
   border-radius: 999px;
-  background: linear-gradient(90deg, transparent, #fffdf2 88%, #fffdf200);
-  animation: cardBeamSweep .42s ease-out both;
 }
 
-@keyframes cardBeamFade {
-  0% { opacity: 0; }
-  12%, 42% { opacity: 1; }
-  100% { opacity: 0; }
+.target-beam::before,
+.card-target-beam::before {
+  top: -2px;
+  left: calc(-1 * var(--beam-tail));
+  width: var(--beam-tail);
+  height: 4px;
+  transform-origin: right center;
+  background: linear-gradient(90deg, #ffd84d00, #ffd84d24 24%, #ffd84d9c 60%, #ffe773 88%, #fff5bc);
+  filter: blur(.4px);
+  box-shadow: 0 0 9px #ffc936a3, 0 0 18px #ffd95345;
+  animation: beamTrail 1.05s ease-out both;
 }
 
-@keyframes cardBeamSweep {
-  0% { left: 0; opacity: 0; }
-  24%, 76% { opacity: 1; }
-  100% { left: 78%; opacity: 0; }
+.target-beam::after,
+.card-target-beam::after {
+  top: -4px;
+  left: -5px;
+  width: 10px;
+  height: 8px;
+  background: radial-gradient(ellipse, #fffbe1 10%, #ffe577 40%, #ffcd3d00 75%);
+  box-shadow: 0 0 11px #ffdc5bd9, 0 0 22px #ffd24b73;
+  animation: beamHead 1.05s ease-out both;
+}
+
+@keyframes beamTrail {
+  0% { left: calc(-1 * var(--beam-tail)); opacity: 0; }
+  12% { opacity: 1; }
+  72% { left: calc(100% - var(--beam-tail)); opacity: 1; transform: scaleX(1); }
+  100% { left: calc(100% - var(--beam-tail)); opacity: 0; transform: scaleX(0); }
+}
+
+@keyframes beamHead {
+  0% { left: -5px; opacity: 0; }
+  12% { opacity: 1; }
+  72% { left: calc(100% - 5px); opacity: 1; transform: scale(1); }
+  100% { left: calc(100% - 5px); opacity: 0; transform: scale(.4); }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .card-target-beam { animation: none; }
+  .target-beam::before,
+  .card-target-beam::before {
+    left: 0;
+    width: 100%;
+    animation: beamFlash .25s ease-out both;
+  }
+  .target-beam::after,
   .card-target-beam::after { content: none; }
+}
+
+@keyframes beamFlash {
+  from { opacity: .8; }
+  to { opacity: 0; }
 }
 
 /* ========== 人物信息弹窗（不超过2/3屏幕，左图右文） ========== */

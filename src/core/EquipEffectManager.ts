@@ -301,7 +301,7 @@ export class EquipEffectManager {
           this.deck.sendToDiscard(nextSlash);
           this.eventBus.emit(GameEvent.WeaponEffect, { name: '青龙偃月刀', playerId: source.id });
           this.eventBus.emit(GameEvent.Log, {
-            message: `${source.name} 发动【青龙偃月刀】，追加【杀】追击 ${target.name}！`
+            message: `${source.name} 发动【青龙偃月刀】，打出 ${getCardDetail(nextSlash)} 追击 ${target.name}！`
           });
           // 目标再次响应闪
           const targetDriver = this.drivers.get(target.id)!;
@@ -467,7 +467,7 @@ export class EquipEffectManager {
 
     const virtualSlash = createVirtualCard('杀', 'Basic' as any, finalSuit);
     this.eventBus.emit(GameEvent.Log, {
-      message: `${source.name} 将两张牌合成为虚拟【杀】！`
+      message: `${source.name} 用【丈八蛇矛】将 ${getCardDetail(card1)} 和 ${getCardDetail(card2)} 合成为虚拟【杀】！`
     });
 
     return virtualSlash;

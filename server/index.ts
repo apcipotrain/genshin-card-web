@@ -821,6 +821,7 @@ async function startGameForRoom(roomId: string, monarchSlotIndex?: number): Prom
       room.aiFill,
       accountMap,
       tokenToSocket,
+      monarchSlotIndex,
     );
 
     gameHosts.set(roomId, host);

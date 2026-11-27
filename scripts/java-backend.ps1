@@ -1,7 +1,8 @@
 param(
     [ValidateSet('run', 'test', 'package')]
     [string]$Task = 'run',
-    [switch]$SkipTests
+    [switch]$SkipTests,
+    [switch]$RedisIntegration
 )
 
 . (Join-Path $PSScriptRoot 'backend-common.ps1')
@@ -11,6 +12,7 @@ Initialize-JavaTools
 $moduleDirectory = Join-Path $script:ProjectRoot 'java-backend'
 $repositoryDirectory = Join-Path $script:ProjectRoot '.cache/maven'
 $mavenArguments = @('-B', '-ntp', "-Dmaven.repo.local=$repositoryDirectory")
+if ($RedisIntegration) { $mavenArguments += '-Dredis.integration=true' }
 if ($Task -eq 'test') {
     $mavenArguments += 'test'
 } else {

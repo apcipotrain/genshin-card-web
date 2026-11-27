@@ -5,6 +5,8 @@ import org.springframework.dao.DuplicateKeyException;
 import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import tools.jackson.databind.json.JsonMapper;
 
 import java.nio.charset.StandardCharsets;
@@ -18,6 +20,7 @@ import java.util.*;
 class AccountService {
     private final AccountRepository repository;
     private final JsonMapper json;
+    private final AccountProfileCache profileCache;
     private final String gameServiceKey;
     private final Duration sessionTtl;
     private final BCryptPasswordEncoder passwords = new BCryptPasswordEncoder(12);
@@ -25,13 +28,14 @@ class AccountService {
     private static final Set<String> ROLES = Set.of("Monarch", "Minister", "Rebel", "Traitor");
     private static final String PREHASHED_BCRYPT = "{bcrypt-sha256}";
 
-    AccountService(AccountRepository repository, JsonMapper json,
+    AccountService(AccountRepository repository, JsonMapper json, AccountProfileCache profileCache,
                    @Value("${app.game-service-key}") String gameServiceKey,
                    @Value("${app.session-ttl}") Duration sessionTtl) {
         if (gameServiceKey == null || gameServiceKey.isBlank()) throw new IllegalStateException("GAME_SERVICE_KEY 必须设置；请使用项目启动脚本");
         if (sessionTtl.isZero() || sessionTtl.isNegative()) throw new IllegalStateException("ACCOUNT_SESSION_TTL 必须大于零");
         this.repository = repository;
         this.json = json;
+        this.profileCache = profileCache;
         this.gameServiceKey = gameServiceKey;
         this.sessionTtl = sessionTtl;
     }
@@ -89,7 +93,16 @@ class AccountService {
 
     @Transactional(readOnly = true)
     public Map<String, Object> profile(String authorization) {
-        return Map.of("success", true, "account", view(authenticated(authorization, false)));
+        // Cached profiles never grant access: session expiry and logout remain authoritative in SQL.
+        String accountId = authenticatedAccountId(authorization);
+        // A caller can join this read method to an outer write transaction. Never publish its
+        // uncommitted row (or hide its own changes behind a cache hit) to other requests.
+        if (TransactionSynchronizationManager.isActualTransactionActive()
+                && !TransactionSynchronizationManager.isCurrentTransactionReadOnly()) {
+            return Map.of("success", true, "account", view(requireAccount(accountId, false)));
+        }
+        Map<String, Object> profile = profileCache.get(accountId, () -> view(requireAccount(accountId, false)));
+        return Map.of("success", true, "account", profile);
     }
 
     @Transactional
@@ -106,6 +119,7 @@ class AccountService {
         if (avatar != null && avatar.length() > 262144) throw new ApiException(400, "头像数据过大");
         AccountData changed = account.withProfile(nextNickname, avatar == null ? account.avatar() : avatar);
         repository.update(changed);
+        evictProfileAfterCommit(account.id());
         return Map.of("success", true, "account", view(changed));
     }
 
@@ -120,6 +134,7 @@ class AccountService {
         if (account.settings().size() > 64 || json.writeValueAsString(account.settings()).length() > 16384)
             throw new ApiException(400, "设置总量过大");
         repository.update(account);
+        evictProfileAfterCommit(account.id());
     }
 
     @Transactional
@@ -132,6 +147,7 @@ class AccountService {
         AccountData account = authenticated(authorization, true);
         stars.forEach((level, value) -> account.pveStars().merge(level, value, Math::max));
         repository.update(account);
+        evictProfileAfterCommit(account.id());
     }
 
     public void requireGameService(String supplied) {
@@ -164,6 +180,7 @@ class AccountService {
         Map<String, Object> result = Map.of("success", true, "oldLevel", oldLevel, "newLevel", newLevel,
                 "totalExp", changed.exp(), "leveledUp", newLevel > oldLevel);
         repository.rememberOperation(accountId, operationId, requestHash, result);
+        evictProfileAfterCommit(accountId);
         return result;
     }
 
@@ -172,11 +189,33 @@ class AccountService {
     }
 
     private AccountData authenticated(String authorization, boolean lock) {
+        return requireAccount(authenticatedAccountId(authorization), lock);
+    }
+
+    private String authenticatedAccountId(String authorization) {
         String id = repository.sessionAccount(sha256(bearer(authorization)));
         if (id == null) throw new ApiException(401, "登录已失效，请重新登录");
+        return id;
+    }
+
+    private AccountData requireAccount(String id, boolean lock) {
         AccountData account = repository.findById(id, lock);
         if (account == null) throw new ApiException(401, "登录已失效，请重新登录");
         return account;
+    }
+
+    private void evictProfileAfterCommit(String accountId) {
+        // Deleting before commit would allow another reader to cache the old SQL row again.
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    profileCache.evict(accountId);
+                }
+            });
+        } else {
+            profileCache.evict(accountId);
+        }
     }
 
     private static String bearer(String header) {

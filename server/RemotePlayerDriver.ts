@@ -6,10 +6,9 @@
 import type { Socket } from 'socket.io';
 import { randomUUID } from 'node:crypto';
 import { GameSession } from '../src/core/GameSession.js';
+import { HUMAN_DECISION_TIMEOUT_MS } from '../src/core/GameTiming.js';
 import { CARD_SUITS, type CardSuit, type IPlayerDriver, type PlayerState, type Card, type GameContextSnapshot, type ZoneSelection } from '../src/core/types.js';
 import { serializeForPvpViewer } from './PvpVisibility.js';
-
-const TIMEOUT_MS = 10000; // 10秒
 
 export class RemotePlayerDriver implements IPlayerDriver {
   readonly playerId: number;
@@ -18,6 +17,9 @@ export class RemotePlayerDriver implements IPlayerDriver {
   private requestIdCounter = 0;
   private readonly requestPrefix = randomUUID();
   private disposed = false;
+  private activeSkillRequest: string | null = null;
+  private plannedTargets: Array<{ reason: string; targetId: number | null }> = [];
+  private plannedIronChainMode: 'recast' | 'chain' | null = null;
   private unregisterSession: () => void;
   private readonly onResponse = (data: { requestId: string; result: any }) => {
     if (!this.disposed && data && typeof data.requestId === 'string') {
@@ -49,6 +51,7 @@ export class RemotePlayerDriver implements IPlayerDriver {
     this.unregisterSession?.();
     for (const pending of [...this.pendingResolves.values()]) pending.resolve(pending.defaultValue);
     this.pendingResolves.clear();
+    this.clearPlayDecision();
   }
 
   private async request(type: string, data: any, defaultValue: any): Promise<any> {
@@ -61,7 +64,7 @@ export class RemotePlayerDriver implements IPlayerDriver {
         this.pendingResolves.delete(requestId);
         console.log(`[RemoteDriver] Player ${this.playerId} timeout on ${type}, defaulting to`, defaultValue);
         resolve(defaultValue);
-      }, TIMEOUT_MS);
+      }, HUMAN_DECISION_TIMEOUT_MS);
 
       this.pendingResolves.set(requestId, { resolve, defaultValue });
 
@@ -69,7 +72,7 @@ export class RemotePlayerDriver implements IPlayerDriver {
         requestId,
         type,
         data,
-        timeoutSec: TIMEOUT_MS / 1000,
+        timeoutSec: HUMAN_DECISION_TIMEOUT_MS / 1000,
       });
       return () => {
         clearTimeout(timer);
@@ -82,7 +85,45 @@ export class RemotePlayerDriver implements IPlayerDriver {
   // ---------- IPlayerDriver 实现 ----------
 
   async promptPlayCard(state: PlayerState, ctx: GameContextSnapshot): Promise<number> {
-    return this.request('playCard', { state: this.sanitizeState(state), ctx: this.sanitizeContext(ctx) }, -1);
+    this.clearPlayDecision();
+    const result: unknown = await this.request('playCard', {
+      state: this.sanitizeState(state), ctx: this.sanitizeContext(ctx),
+    }, -1);
+    if (typeof result === 'number') return Number.isInteger(result) ? result : -1;
+    if (!result || typeof result !== 'object' || Array.isArray(result)) return -1;
+    const decision = result as Record<string, unknown>;
+    if (typeof decision.skillId === 'string' && decision.skillId.length <= 100) {
+      this.activeSkillRequest = decision.skillId;
+      return -3;
+    }
+    const cardIndex = decision.cardIndex;
+    if (typeof cardIndex !== 'number' || !Number.isInteger(cardIndex)
+        || cardIndex < -2 || cardIndex >= state.handCards.length) return -1;
+    if (Array.isArray(decision.targets)) {
+      this.plannedTargets = decision.targets.slice(0, 16).flatMap(target => {
+        if (!target || typeof target !== 'object' || typeof target.reason !== 'string'
+            || target.reason.length > 160) return [];
+        const targetId = target.targetId;
+        return targetId === null || (typeof targetId === 'number' && Number.isInteger(targetId))
+          ? [{ reason: target.reason, targetId }] : [];
+      });
+    }
+    if (decision.ironChainMode === 'chain' || decision.ironChainMode === 'recast') {
+      this.plannedIronChainMode = decision.ironChainMode;
+    }
+    return cardIndex;
+  }
+
+  takeActiveSkillRequest(): string | null {
+    const skillId = this.activeSkillRequest;
+    this.activeSkillRequest = null;
+    return skillId;
+  }
+
+  private clearPlayDecision(): void {
+    this.activeSkillRequest = null;
+    this.plannedTargets = [];
+    this.plannedIronChainMode = null;
   }
 
   getNextBestCardIndex?(state: PlayerState, ctx: GameContextSnapshot, excludeIds: Set<number>): number {
@@ -91,6 +132,11 @@ export class RemotePlayerDriver implements IPlayerDriver {
   }
 
   async promptTarget(state: PlayerState, validTargets: number[], reason: string, ctx: GameContextSnapshot): Promise<number | null> {
+    const plannedIndex = this.plannedTargets.findIndex(target => target.reason === reason);
+    if (plannedIndex >= 0) {
+      const [{ targetId }] = this.plannedTargets.splice(plannedIndex, 1);
+      if (targetId === null || validTargets.includes(targetId)) return targetId;
+    }
     return this.request('target', {
       state: this.sanitizeState(state),
       validTargets,
@@ -153,6 +199,11 @@ export class RemotePlayerDriver implements IPlayerDriver {
   }
 
   async promptIronChainMode(state: PlayerState, ctx: GameContextSnapshot): Promise<'recast' | 'chain'> {
+    if (this.plannedIronChainMode) {
+      const mode = this.plannedIronChainMode;
+      this.plannedIronChainMode = null;
+      return mode;
+    }
     return this.request('ironChainMode', {
       state: this.sanitizeState(state),
       ctx: this.sanitizeContext(ctx),
@@ -183,6 +234,20 @@ export class RemotePlayerDriver implements IPlayerDriver {
 
   async promptYesNo(question: string): Promise<boolean> {
     return this.request('yesNo', { question }, false);
+  }
+
+  async promptMagicGuess(state: PlayerState, ctx: GameContextSnapshot): Promise<boolean> {
+    return this.request('magicGuess', {
+      state: this.sanitizeState(state), ctx: this.sanitizeContext(ctx),
+    }, false);
+  }
+
+  async promptMetaphor(): Promise<string | null> {
+    return this.request('metaphor', {}, null);
+  }
+
+  async promptVentiFree(state: PlayerState): Promise<number> {
+    return this.request('ventiFree', { state: this.sanitizeState(state) }, state.maxHp);
   }
 
   async promptSuit(cardNumber: number, totalCards: number): Promise<CardSuit | null> {

@@ -2,6 +2,19 @@
   white-space: nowrap;
 }
 
+.game-page .seat-card.play-target-selected {
+  outline: 2px solid #d2a33e;
+  outline-offset: 2px;
+  box-shadow: 0 0 15px #ffdb6966;
+  cursor: pointer;
+}
+
+.game-page .btn-play-confirm:disabled {
+  opacity: .5;
+  cursor: default;
+  box-shadow: none;
+}
+
 .game-page .play-countdown {
   position: absolute;
   z-index: 6;

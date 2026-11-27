@@ -1,3 +1,4 @@
+import { announceSkill } from '../BattleLog';
 // ============================================================
 // SkillManager.ts — 角色技能管理器
 // ============================================================
@@ -14,7 +15,6 @@ import { areRescueTeammates, getHandLimit, getRoleChineseName } from '../Player'
 import { DamageSystem } from '../DamageSystem';
 import { getDistance } from '../DistanceCalc';
 import { CARD_SUITS, SuitType, ColorType, ElementType, type CardSuit } from '../types';
-import { VoiceManager } from '../../audio/VoiceManager';
 
 export interface SkillInfo {
   id: string;
@@ -263,9 +263,14 @@ export class SkillManager {
   }
 
   /** 成为杀的目标前（雷电将军-永恒） */
+  canBeSlashTarget(target: PlayerState, _source: PlayerState): boolean {
+    return target.heroId !== 'raiden';
+  }
+
   onBeforeSlashTarget(target: PlayerState, source: PlayerState): SkillHookResult {
-    if (target.heroId === 'raiden') {
+    if (!this.canBeSlashTarget(target, source)) {
       this.eventBus.emit(GameEvent.Log, { message: `【永恒】${target.name} 无法成为【杀】的目标！` });
+      announceSkill(this.eventBus, target, '永恒', 'raiden');
       return { intercepted: true };
     }
     return { intercepted: false };
@@ -339,6 +344,7 @@ export class SkillManager {
       const data = this.getData(player.id);
       if (!data.redOniPending) return;
       data.redOniPending = false;
+      announceSkill(this.eventBus, player, '赤鬼', 'itto');
 
       if (effectTriggered) {
         // 乐不思蜀生效：摸牌=已损失体力（上限-当前），跳过弃牌阶段
@@ -381,7 +387,7 @@ export class SkillManager {
   canDelayKitAffect(player: PlayerState, kitName: string): boolean {
     if (player.heroId === 'nahida') {
       this.eventBus.emit(GameEvent.Log, { message: `【智慧】${player.name} 免疫延时锦囊！` });
-      VoiceManager.getInstance().playSkillVoice('nahida', '智慧', player.id);
+      announceSkill(this.eventBus, player, '智慧', 'nahida');
       return false;
     }
     return true;
@@ -408,6 +414,7 @@ export class SkillManager {
       this.eventBus.emit(GameEvent.Log, {
         message: `【幽蝶】${source.name} 伤害+1，造成 ${finalDamage} 点伤害。`
       });
+      announceSkill(this.eventBus, source, '幽蝶', 'hutao');
     }
     return { intercepted: false, data: { damage: finalDamage } };
   }
@@ -563,7 +570,7 @@ export class SkillManager {
     this.eventBus.emit(GameEvent.Log, {
       message: `${player.name} 发动【自由】，体力上限 ${oldMaxHp}→${newMaxHp}，手牌上限=${newHandLimit}`
     });
-    VoiceManager.getInstance().playSkillVoice('venti', '自由', player.id);
+    announceSkill(this.eventBus, player, '自由', 'venti');
     return true;
   }
 
@@ -575,7 +582,7 @@ export class SkillManager {
     this.eventBus.emit(GameEvent.Log, {
       message: `${player.name} 发动【高天】，补了 ${deficit} 张手牌。`
     });
-    VoiceManager.getInstance().playSkillVoice('venti', '高天', player.id);
+    announceSkill(this.eventBus, player, '高天', 'venti');
     }
   }
 
@@ -593,9 +600,9 @@ export class SkillManager {
       this.deck.sendToDiscard(c);
     }
     this.eventBus.emit(GameEvent.Log, {
-      message: `${player.name} 发动【吟游】，将 ${cardCount} 张手牌当一张【酒】打出！`
+      message: `${player.name} 发动【吟游】，将 ${cardCount} 张原牌（${cards.map(getCardDetail).join('、')}）当一张【酒】打出！`
     });
-    VoiceManager.getInstance().playSkillVoice('venti', '吟游', player.id);
+    announceSkill(this.eventBus, player, '吟游', 'venti');
     return true;
   }
 
@@ -637,7 +644,7 @@ export class SkillManager {
         this.eventBus.emit(GameEvent.Log, {
           message: `【玉璋】${p.name} 获得2枚玉璋标记（共${data.jadeCount}枚）。`
         });
-        VoiceManager.getInstance().playSkillVoice('zhongli', '玉璋', p.id);
+        announceSkill(this.eventBus, p, '玉璋', 'zhongli');
       }
       // 代贤每轮限一次，新轮重置
       if (p.heroId === 'alhaitham') {
@@ -688,7 +695,7 @@ export class SkillManager {
     this.eventBus.emit(GameEvent.Log, {
       message: `${player.name} 与 ${target.name} 建立【契约】关系，可互相使用对方手牌。（${target.name}获得1枚玉璋标记）`
     });
-    VoiceManager.getInstance().playSkillVoice('zhongli', '契约', player.id);
+    announceSkill(this.eventBus, player, '契约', 'zhongli');
     return true;
   }
 
@@ -714,7 +721,7 @@ export class SkillManager {
     this.eventBus.emit(GameEvent.Log, {
       message: `${player.name} 发动【闲游】，与 ${target.name} 交换了座位！下轮起效。`
     });
-    VoiceManager.getInstance().playSkillVoice('zhongli', '闲游', player.id);
+    announceSkill(this.eventBus, player, '闲游', 'zhongli');
     return true;
   }
 
@@ -728,7 +735,7 @@ export class SkillManager {
       this.eventBus.emit(GameEvent.Log, {
         message: `【玉璋】${player.name} 移去1枚标记抵消1点伤害。（剩余${data.jadeCount}枚）`
       });
-      VoiceManager.getInstance().playSkillVoice('zhongli', '玉璋', player.id);
+      announceSkill(this.eventBus, player, '玉璋', 'zhongli');
     }
     return remaining;
   }
@@ -783,7 +790,7 @@ export class SkillManager {
     this.eventBus.emit(GameEvent.Log, {
       message: `${player.name} 发动【御决】，令 ${t1.name} 对 ${t2.name} 发起决斗！`
     });
-    VoiceManager.getInstance().playSkillVoice('raiden', '御决', player.id);
+    announceSkill(this.eventBus, player, '御决', 'raiden');
 
     // 各摸1张牌
     this.deck.drawCards(t1, 1);
@@ -854,7 +861,7 @@ export class SkillManager {
       this.eventBus.emit(GameEvent.Log, {
         message: `${source.name} 发动【无想】防止了伤害，获得1枚标记（共${data.musouCount}枚）。`
       });
-      VoiceManager.getInstance().playSkillVoice('raiden', '无想', source.id);
+      announceSkill(this.eventBus, source, '无想', 'raiden');
       return { intercepted: true };
     } else {
       const bonus = musouCount * 2;
@@ -863,7 +870,7 @@ export class SkillManager {
       this.eventBus.emit(GameEvent.Log, {
         message: `${source.name} 发动【无想】，伤害 ${damage}→${totalDamage}，移除所有标记。`
       });
-      VoiceManager.getInstance().playSkillVoice('raiden', '无想', source.id);
+      announceSkill(this.eventBus, source, '无想', 'raiden');
       return { intercepted: false, data: { damage: totalDamage } };
     }
   }
@@ -916,7 +923,7 @@ export class SkillManager {
       this.eventBus.emit(GameEvent.Log, {
         message: `${player.name} 发动【囚笼】，弃置了 ${getCardDetail(basic)}，令【${card.name}】生效两次！`
       });
-      VoiceManager.getInstance().playSkillVoice('nahida', '囚笼', player.id);
+      announceSkill(this.eventBus, player, '囚笼', 'nahida');
     return true; // 调用者需要处理"生效两次"
   }
 
@@ -924,16 +931,18 @@ export class SkillManager {
     const data = this.getData(player.id);
     const allMagicCards = player.handCards.filter(c => c.type === 'Magic');
     if (allMagicCards.length === 0) return false;
+    if (!this.canUseCardsActively(player, allMagicCards)) return false;
 
-    // 人类玩家通过 showMetaphorPrompt 弹窗选择后传入 ctx.metaphorCardName
+    // 每种驱动通过自己的交互通道选择，技能结算由同一对局循环负责。
     let chosenCardName: string | null = (ctx as any).metaphorCardName ?? null;
-
-    // AI 兜底：无人类选牌时自动决定（有1血敌人→决斗，否则无中生有）
     if (!chosenCardName) {
       const driverAny = this.drivers.get(player.id) as any;
-      // 仅对 AI 驱动（AIDriver/DelayedAIDriver）自动决策，RemotePlayerDriver 的 promptYesNo 存在但不应走此分支
-      const isAI = driverAny && !driverAny.getNextBestCardIndex && !driverAny.promptSelectCard && driverAny.promptActiveSkill;
-      if (isAI) {
+      if (driverAny?.promptMetaphor) {
+        chosenCardName = await driverAny.promptMetaphor();
+        const allowed = ['南蛮入侵', '万箭齐发', '桃园结义', '五谷丰登', '无中生有',
+          '过河拆桥', '顺手牵羊', '决斗', '火攻', '借刀杀人', '铁索连环'];
+        if (!chosenCardName || !allowed.includes(chosenCardName)) return false;
+      } else if (driverAny?.isAutomated) {
         const enemies = getAlivePlayers(this.allPlayers).filter(p => p.id !== player.id && driverAny.isEnemy?.(player, p));
         chosenCardName = enemies.some(e => e.hp <= 1) ? '决斗' : '无中生有';
       }
@@ -957,9 +966,9 @@ export class SkillManager {
     }
 
       this.eventBus.emit(GameEvent.Log, {
-        message: `${player.name} 发动【比喻】，将 ${magicCount} 张锦囊牌当作【${chosenCardName}】使用！`
+        message: `${player.name} 发动【比喻】，将 ${magicCount} 张锦囊牌（${allMagicCards.map(getCardDetail).join('、')}）当作【${chosenCardName}】使用！`
       });
-      VoiceManager.getInstance().playSkillVoice('nahida', '比喻', player.id);
+      announceSkill(this.eventBus, player, '比喻', 'nahida');
 
     if (this.cardEffectManager) {
       const ok = await this.cardEffectManager.executeMagicByName(chosenCardName, player);
@@ -1004,7 +1013,7 @@ export class SkillManager {
     this.eventBus.emit(GameEvent.Log, {
       message: `${player.name} 发动【正义】，获得了判定牌 ${getCardDetail(judgeCard)}`
     });
-    VoiceManager.getInstance().playSkillVoice('furina', '正义', player.id);
+    announceSkill(this.eventBus, player, '正义', 'furina');
   }
 
   private async furinaSing(player: PlayerState): Promise<void> {
@@ -1033,7 +1042,7 @@ export class SkillManager {
     this.eventBus.emit(GameEvent.Log, {
       message: `${player.name} 发动【歌颂】，判定牌：${getCardDetail(judgeCard)}`
     });
-    VoiceManager.getInstance().playSkillVoice('furina', '歌颂', player.id);
+    announceSkill(this.eventBus, player, '歌颂', 'furina');
 
     if (judgeCard.suit === SuitType.Spade || judgeCard.suit === SuitType.Club) {
       // 黑色：回复1点体力，判定生效触发正义
@@ -1076,7 +1085,7 @@ export class SkillManager {
     this.eventBus.emit(GameEvent.Log, {
       message: `${player.name} 发动【罪舞】！判定牌：${getCardDetail(judgeCard)}`
     });
-    VoiceManager.getInstance().playSkillVoice('furina', '罪舞', player.id);
+    announceSkill(this.eventBus, player, '罪舞', 'furina');
 
     if (judgeCard.suit === SuitType.Heart || judgeCard.suit === SuitType.Diamond) {
       // 红色：回复3点体力，判定生效触发正义
@@ -1142,7 +1151,7 @@ export class SkillManager {
     this.eventBus.emit(GameEvent.Log, {
       message: `${player.name} 发动【圣火】，将 ${getCardDetail(normalSlashes[0])} 转为【火杀】！`
     });
-    VoiceManager.getInstance().playSkillVoice('mavuika', '圣火', player.id);
+    announceSkill(this.eventBus, player, '圣火', 'mavuika');
     return true;
   }
 
@@ -1153,7 +1162,7 @@ export class SkillManager {
       this.eventBus.emit(GameEvent.Log, {
         message: `${source.name} 的【圣火】触发，回复1点体力。HP: ${source.hp}/${source.maxHp}`
       });
-      VoiceManager.getInstance().playSkillVoice('mavuika', '圣火', source.id);
+      announceSkill(this.eventBus, source, '圣火', 'mavuika');
     }
   }
 
@@ -1168,7 +1177,7 @@ export class SkillManager {
       this.eventBus.emit(GameEvent.Log, {
         message: `${player.name} 的【领袖】激活！(HP ${player.hp}/${player.maxHp}，全场最高${highestCurrentHp})直到下回合开始最多受到2点伤害。`
       });
-      VoiceManager.getInstance().playSkillVoice('mavuika', '领袖', player.id);
+      announceSkill(this.eventBus, player, '领袖', 'mavuika');
     } else {
       data.leaderActive = false;
       data.leaderDamageTaken = 0;
@@ -1186,7 +1195,7 @@ export class SkillManager {
         this.eventBus.emit(GameEvent.Log, {
           message: `【领袖】${player.name} 累计已受 ${data.leaderDamageTaken} 点伤害，减免了 ${damage - actual} 点。`
         });
-        VoiceManager.getInstance().playSkillVoice('mavuika', '领袖', player.id);
+        announceSkill(this.eventBus, player, '领袖', 'mavuika');
       }
       return actual;
     }
@@ -1230,7 +1239,7 @@ export class SkillManager {
     this.eventBus.emit(GameEvent.Log, {
       message: `${player.name} 发动【少女】，体力上限-1（${player.maxHp}），获得2枚"空月"标记（共${data.emptyMoonCount}枚）。`
     });
-    VoiceManager.getInstance().playSkillVoice('columbina', '少女', player.id);
+    announceSkill(this.eventBus, player, '少女', 'columbina');
     this.checkColumbinaTransform(player);
   }
 
@@ -1248,7 +1257,7 @@ export class SkillManager {
     this.eventBus.emit(GameEvent.Log, {
       message: `${player.name} 发动【少女】，体力上限-1（${player.maxHp}），获得2枚"空月"标记（共${data.emptyMoonCount}枚）。`
     });
-    VoiceManager.getInstance().playSkillVoice('columbina', '少女', player.id);
+    announceSkill(this.eventBus, player, '少女', 'columbina');
     this.checkColumbinaTransform(player);
   }
 
@@ -1284,7 +1293,7 @@ export class SkillManager {
     this.eventBus.emit(GameEvent.Log, {
       message: `${player.name} 移去1枚"空月"标记，令锦囊无效。（剩余${data.emptyMoonCount}枚）`
     });
-    VoiceManager.getInstance().playSkillVoice('columbina', '少女', player.id);
+    announceSkill(this.eventBus, player, '少女', 'columbina');
     return { intercepted: true };
   }
 
@@ -1315,7 +1324,7 @@ export class SkillManager {
     this.eventBus.emit(GameEvent.Log, {
       message: `${player.name} 发动【月神】，移去1枚"空月"标记（剩余${data.emptyMoonCount}枚），摸牌数+${emptyMoonCount}！`
     });
-    VoiceManager.getInstance().playSkillVoice('columbina', '月神', player.id);
+    announceSkill(this.eventBus, player, '月神', 'columbina');
 
     // 选择至多X名敌方角色下回合摸牌-1
     const driverAny = driver as any;
@@ -1424,7 +1433,7 @@ export class SkillManager {
     this.eventBus.emit(GameEvent.Log, {
       message: `${player.name} 发动【红枫】，将一张牌扣置为“枫”（共 ${data.mapleLeaves.length} 张）。`
     });
-    VoiceManager.getInstance().playSkillVoice('kazuha', '红枫', player.id);
+    announceSkill(this.eventBus, player, '红枫', 'kazuha');
     this._kazuhaShowEffects(data.mapleLeaves);
     return true;
   }
@@ -1443,6 +1452,7 @@ export class SkillManager {
       if (data.mapleLeaves.length > 0) data.mapleLeaves.splice(0, 1);
       return false;
     }
+    if (!this.canUseCardsActively(player, [leaf])) return false;
     data.mapleLeaves.splice(0, 1);
     this.deck.sendToDiscard(leaf);
 
@@ -1493,7 +1503,9 @@ export class SkillManager {
     if (aliveOthers.length === 0) return;
 
     // 只处理一张枫（每回合限一次）
-    const leaf = mapleLeaves.pop()!;
+    const leaf = mapleLeaves[mapleLeaves.length - 1];
+    if (!this.canUseCardsActively(player, [leaf])) return;
+    mapleLeaves.pop();
     this.deck.sendToDiscard(leaf);
     data.fallenLeavesUsedThisTurn = true;
 
@@ -1512,7 +1524,7 @@ export class SkillManager {
     this.eventBus.emit(GameEvent.Log, {
       message: `${player.name} 将"枫"化作【${kitName}】对 ${target.name} 使用！`
     });
-    VoiceManager.getInstance().playSkillVoice('kazuha', '落叶', player.id);
+    announceSkill(this.eventBus, player, '落叶', 'kazuha');
 
     if (kitName === '过河拆桥') {
       if (target.handCards.length > 0) {
@@ -1583,11 +1595,12 @@ export class SkillManager {
     const target = aliveOthers.find(p => p.id === targetId)!;
     const tData = this.getData(target.id);
     tData.hasFireworkMark = true;
+    tData.fireworkSourceId = player.id;
 
     this.eventBus.emit(GameEvent.Log, {
       message: `${player.name} 发动【夏祭】，弃置 ${getCardDetail(selected)}，为 ${target.name} 挂上"烟花"标记！`
     });
-    VoiceManager.getInstance().playSkillVoice('yoimiya', '夏祭', player.id);
+    announceSkill(this.eventBus, player, '夏祭', 'yoimiya');
 
     return true;
   }
@@ -1598,6 +1611,9 @@ export class SkillManager {
     if (!data.hasFireworkMark) return false;
 
     data.hasFireworkMark = false;
+    const fireworkSource = this.allPlayers.find(p => p.id === data.fireworkSourceId);
+    delete data.fireworkSourceId;
+    if (fireworkSource) announceSkill(this.eventBus, fireworkSource, '夏祭', 'yoimiya');
     this.eventBus.emit(GameEvent.Log, {
       message: `💥 ${player.name} 身上的"烟花"标记引爆！桃的效果无效。`
     });
@@ -1741,7 +1757,7 @@ export class SkillManager {
             this.eventBus.emit(GameEvent.Log, {
               message: `${neuv.name} 发动【审判】，弃置 ${getCardDetail(blackCard)}，将花色改为♠（令敌方生效）！`
             });
-            VoiceManager.getInstance().playSkillVoice('neuvillette', '审判', neuv.id);
+            announceSkill(this.eventBus, neuv, '审判', 'neuvillette');
             return { modified: true, card: judgeCard };
           }
         } else if (judgeCard.number < 2 || judgeCard.number > 9) {
@@ -1756,7 +1772,7 @@ export class SkillManager {
             this.eventBus.emit(GameEvent.Log, {
               message: `${neuv.name} 发动【审判】，弃置 ${getCardDetail(blackCard)}，将点数改为${judgeCard.number}（令敌方生效）！`
             });
-            VoiceManager.getInstance().playSkillVoice('neuvillette', '审判', neuv.id);
+            announceSkill(this.eventBus, neuv, '审判', 'neuvillette');
             return { modified: true, card: judgeCard };
           }
         }
@@ -1781,7 +1797,7 @@ export class SkillManager {
           this.eventBus.emit(GameEvent.Log, {
             message: `${neuv.name} 发动【审判】，弃置 ${getCardDetail(redCard)}，将花色改为♥（令友方不生效）！`
           });
-          VoiceManager.getInstance().playSkillVoice('neuvillette', '审判', neuv.id);
+          announceSkill(this.eventBus, neuv, '审判', 'neuvillette');
           return { modified: true, card: judgeCard };
         }
       }
@@ -1798,7 +1814,7 @@ export class SkillManager {
           this.eventBus.emit(GameEvent.Log, {
             message: `${neuv.name} 发动【审判】，弃置 ${getCardDetail(blackCard)}，将点数改为${judgeCard.number}（令友方不生效）！`
           });
-          VoiceManager.getInstance().playSkillVoice('neuvillette', '审判', neuv.id);
+          announceSkill(this.eventBus, neuv, '审判', 'neuvillette');
           return { modified: true, card: judgeCard };
         }
       }
@@ -1820,7 +1836,7 @@ export class SkillManager {
     this.eventBus.emit(GameEvent.Log, {
       message: `${neuv.name} 发动【龙权】，摸1张牌。`
     });
-    VoiceManager.getInstance().playSkillVoice('neuvillette', '龙权', neuv.id);
+    announceSkill(this.eventBus, neuv, '龙权', 'neuvillette');
   }
 
   // ======================== 八重神子技能 ========================
@@ -1895,7 +1911,7 @@ export class SkillManager {
       this.eventBus.emit(GameEvent.Log, {
         message: `${player.name} 发动【狐魅】！${actor.name} 选择对 ${target.name} 使用一张【杀】。`
       });
-      VoiceManager.getInstance().playSkillVoice('yae', '狐魅', player.id);
+      announceSkill(this.eventBus, player, '狐魅', 'yae');
       const slash = actor.handCards.find(c => isSlash(c));
       if (slash) {
         const idx = actor.handCards.indexOf(slash);
@@ -1909,7 +1925,7 @@ export class SkillManager {
       this.eventBus.emit(GameEvent.Log, {
         message: `${player.name} 发动【狐魅】！${actor.name} 选择交给 ${player.name} 一张牌。`
       });
-      VoiceManager.getInstance().playSkillVoice('yae', '狐魅', player.id);
+      announceSkill(this.eventBus, player, '狐魅', 'yae');
       if (actor.handCards.length > 0) {
         const priority: Record<string, number> = {
           '桃': 10, '无懈可击': 9, '酒': 8, '闪': 7,
@@ -1941,7 +1957,7 @@ export class SkillManager {
     this.eventBus.emit(GameEvent.Log, {
       message: `${player.name} 发动【宫司】，观看牌堆顶：${cardList}。选择1张放回，剩余收入手牌。`
     });
-    VoiceManager.getInstance().playSkillVoice('yae', '宫司', player.id);
+    announceSkill(this.eventBus, player, '宫司', 'yae');
 
     const driver = this.drivers.get(player.id);
     const driverAny = driver as any;
@@ -2084,7 +2100,7 @@ export class SkillManager {
     this.eventBus.emit(GameEvent.Log, {
       message: `${player.name} 发动【工匠】，失去1点体力，选择${target.name}（装备数${equipCount}），摸${equipCount}张牌。`
     });
-    VoiceManager.getInstance().playSkillVoice('xilonen', '工匠', player.id);
+    announceSkill(this.eventBus, player, '工匠', 'xilonen');
 
     // 选择X张手牌作为装备复制品，装备给任意角色
     if (player.handCards.length >= equipCount && equipCount > 0) {
@@ -2220,7 +2236,7 @@ export class SkillManager {
     this.eventBus.emit(GameEvent.Log, {
       message: `${player.name} 发动【祝福】，${target.name} 下回合摸牌数+${bonus}。`
     });
-    VoiceManager.getInstance().playSkillVoice('xilonen', '祝福', player.id);
+    announceSkill(this.eventBus, player, '祝福', 'xilonen');
     return true;
   }
 
@@ -2246,7 +2262,7 @@ export class SkillManager {
         this.eventBus.emit(GameEvent.Log, {
           message: `【三尸】${player.name} 使用的第${cardsPlayedThisPhase}张牌点数为${card.number}（质数），摸${cardsPlayedThisPhase}张牌！`
         });
-        VoiceManager.getInstance().playSkillVoice('zibai', '三尸', player.id);
+        announceSkill(this.eventBus, player, '三尸', 'zibai');
     }
   }
 
@@ -2261,7 +2277,7 @@ export class SkillManager {
         this.eventBus.emit(GameEvent.Log, {
           message: `【三尸】${player.name} 打出第${cardsPlayedThisPhase}张牌（5的倍数），获得1枚玉璋标记（共${data.jadeCount}枚）。`
         });
-        VoiceManager.getInstance().playSkillVoice('zibai', '三尸', player.id);
+        announceSkill(this.eventBus, player, '三尸', 'zibai');
       }
     }
   }
@@ -2358,7 +2374,7 @@ export class SkillManager {
       this.eventBus.emit(GameEvent.Log, {
         message: `【狱长】${wrio.name} 对 ${judgeTarget.name} 造成1点伤害！`
       });
-      VoiceManager.getInstance().playSkillVoice('wriothesley', '狱长', wrio.id);
+      announceSkill(this.eventBus, wrio, '狱长', 'wriothesley');
       // 使用damageSystem直接调用
       await this.damageSystem.applyHpChange(judgeTarget, -1, null, wrio);
     } else {
@@ -2377,7 +2393,7 @@ export class SkillManager {
 
   private async wriothesleyDuke(player: PlayerState, ctx: GameContextSnapshot): Promise<boolean> {
     const data = this.getData(player.id);
-    const blackCards = player.handCards.filter(c => getCardColor(c) === ColorType.Black);
+    const blackCards = player.handCards.filter(c => getCardColor(c) === ColorType.Black && !this.isSuitSealed(c.suit));
     if (blackCards.length === 0) return false;
 
     const driver = this.drivers.get(player.id)!;
@@ -2386,10 +2402,11 @@ export class SkillManager {
 
     const ctx2 = this.buildContext(player.id);
     const cardIdx = await driver.promptSelectCard?.(player, '公爵-选择一张黑色牌当【乐不思蜀】', 
-      c => getCardColor(c) === ColorType.Black, ctx2) ?? -1;
-    if (cardIdx < 0) return false;
+      c => getCardColor(c) === ColorType.Black && !this.isSuitSealed(c.suit), ctx2) ?? -1;
+    if (cardIdx < 0 || cardIdx >= player.handCards.length) return false;
 
     const selected = player.handCards[cardIdx];
+    if (getCardColor(selected) !== ColorType.Black || !this.canUseCardsActively(player, [selected])) return false;
     player.handCards.splice(cardIdx, 1);
     this.deck.sendToDiscard(selected);
 
@@ -2407,7 +2424,7 @@ export class SkillManager {
     this.eventBus.emit(GameEvent.Log, {
       message: `${player.name} 发动【公爵】，将 ${getCardDetail(selected)} 当【乐不思蜀】对 ${target.name} 使用！`
     });
-    VoiceManager.getInstance().playSkillVoice('wriothesley', '公爵', player.id);
+    announceSkill(this.eventBus, player, '公爵', 'wriothesley');
     return true;
   }
 
@@ -2445,7 +2462,7 @@ export class SkillManager {
       this.eventBus.emit(GameEvent.Log, {
         message: `【往生】${hutao.name} 获得了 ${dyingPlayer.name} 的 ${cards.length} 张手牌！`
       });
-      VoiceManager.getInstance().playSkillVoice('hutao', '往生', hutao.id);
+      announceSkill(this.eventBus, hutao, '往生', 'hutao');
   }
 
   /** 胡桃-往生：死亡时拿装备 */
@@ -2462,7 +2479,7 @@ export class SkillManager {
         this.eventBus.emit(GameEvent.Log, {
           message: `【往生】${hutao.name} 获得了 ${deadPlayer.name} 的装备 ${equip.name}！`
         });
-        VoiceManager.getInstance().playSkillVoice('hutao', '往生', hutao.id);
+        announceSkill(this.eventBus, hutao, '往生', 'hutao');
       }
     }
   }
@@ -2481,7 +2498,7 @@ export class SkillManager {
       this.eventBus.emit(GameEvent.Log, {
         message: `${player.name} 发动【幽蝶】，体力流失至1点，造成的所有伤害+1！`
       });
-      VoiceManager.getInstance().playSkillVoice('hutao', '幽蝶', player.id);
+      announceSkill(this.eventBus, player, '幽蝶', 'hutao');
       return true;
   }
 
@@ -2502,6 +2519,7 @@ export class SkillManager {
       this.eventBus.emit(GameEvent.Log, {
         message: `【幽蝶】${killer.name} 击杀角色，回复2点体力！HP: ${killer.hp}/${killer.maxHp}`
       });
+      announceSkill(this.eventBus, killer, '幽蝶', 'hutao');
     }
   }
 
@@ -2568,7 +2586,7 @@ export class SkillManager {
     this.eventBus.emit(GameEvent.Log, {
       message: `【七星】${player.name} 与 ${target.name} 各回复2点体力，获得2枚玉璋标记！`
     });
-    VoiceManager.getInstance().playSkillVoice('ningguang', '七星', player.id);
+    announceSkill(this.eventBus, player, '七星', 'ningguang');
     return true;
   }
 
@@ -2613,7 +2631,7 @@ export class SkillManager {
       this.eventBus.emit(GameEvent.Log, {
         message: `【天权】${player.name} 对 ${target.name} 发动天权，翻开牌堆顶3张牌令其猜测花色！`
       });
-      VoiceManager.getInstance().playSkillVoice('ningguang', '天权', player.id);
+      announceSkill(this.eventBus, player, '天权', 'ningguang');
 
       // ========== 凝光专用播报：显示3张牌详情 + 对方每张猜的花色 ==========
     const cardDetails = topCards.map(c => getCardDetail(c)).join('，');
@@ -2678,7 +2696,7 @@ export class SkillManager {
     this.eventBus.emit(GameEvent.Log, {
       message: `【璇玑】${player.name} 将一张牌置于牌堆顶。`
     });
-    VoiceManager.getInstance().playSkillVoice('ningguang', '璇玑', player.id);
+    announceSkill(this.eventBus, player, '璇玑', 'ningguang');
   }
 
   // ======================== 艾尔海森技能 ========================
@@ -2736,7 +2754,7 @@ export class SkillManager {
     this.eventBus.emit(GameEvent.Log, {
       message: `${player.name} 发动【知论】，将一张牌扣置于武将牌上（共 ${data.knowledgeCards.length} 张）。`
     });
-    VoiceManager.getInstance().playSkillVoice('alhaitham', '知论', player.id);
+    announceSkill(this.eventBus, player, '知论', 'alhaitham');
     return true;
   }
 
@@ -2753,8 +2771,9 @@ export class SkillManager {
     const card = data.knowledgeCards.pop();
     this.deck.sendToDiscard(card);
     this.eventBus.emit(GameEvent.Log, {
-      message: `${player.name} 使用了一张"知论"牌当作【无懈可击】。`
+      message: `${player.name} 将"知论"原牌 ${getCardDetail(card)} 当作【无懈可击】使用。`
     });
+    announceSkill(this.eventBus, player, '知论');
     return true;
   }
 
@@ -2783,7 +2802,7 @@ export class SkillManager {
       this.eventBus.emit(GameEvent.Log, {
         message: `${alhaitham.name} 发动【代贤】，获得了【${magicCard.name}】。`
       });
-      VoiceManager.getInstance().playSkillVoice('alhaitham', '代贤', alhaitham.id);
+      announceSkill(this.eventBus, alhaitham, '代贤', 'alhaitham');
       return true;
     }
     return false;
@@ -2805,7 +2824,7 @@ export class SkillManager {
     skills.push({
       id: 'xiao_demontamer',
       name: '降魔',
-      description: `出牌阶段开始时，可弃置一种花色的所有手牌，直到下回合开始所有角色不能主动使用该花色的牌。${sealedList.length > 0 ? `已封印：${sealedList.join(',')}` : ''}`,
+      description: `出牌阶段开始时，可弃置一种花色的所有手牌，直到你的下回合开始所有角色不能主动使用该花色的牌。${sealedList.length > 0 ? `已封印：${sealedList.join(',')}` : ''}`,
       type: 'active',
       usable: (p, c) => {
         const d = this.getData(p.id);
@@ -2839,10 +2858,11 @@ export class SkillManager {
     // 让玩家选择封印哪个花色（通过选择该花色的一张牌）
     const driver = this.drivers.get(player.id)!;
     const cardIdx = await driver.promptSelectCard?.(player, '降魔-选择一张牌，封印其花色并弃置所有该花色手牌', 
-      c => !data.sealedSuits[c.suit], ctx) ?? -1;
-    if (cardIdx < 0) return;
+      c => !data.gameSealedSuits[c.suit] && !data.sealedSuits[c.suit], ctx) ?? -1;
+    if (!Number.isInteger(cardIdx) || cardIdx < 0 || cardIdx >= player.handCards.length) return;
 
     const chosenSuit = player.handCards[cardIdx].suit;
+    if (data.gameSealedSuits[chosenSuit] || data.sealedSuits[chosenSuit]) return;
 
     // 弃置该花色的所有手牌
     const toDiscard = player.handCards.filter(c => c.suit === chosenSuit);
@@ -2856,9 +2876,9 @@ export class SkillManager {
     data.gameSealedSuits[chosenSuit] = true; // 每局限一次
     const suitNames: Record<string, string> = { Heart: '♥', Diamond: '♦', Spade: '♠', Club: '♣' };
       this.eventBus.emit(GameEvent.Log, {
-        message: `【降魔】${player.name} 弃置了所有${suitNames[chosenSuit] || chosenSuit}花色手牌（${toDiscard.length}张），封印该花色直到下回合开始！`
+        message: `【降魔】${player.name} 弃置了所有${suitNames[chosenSuit] || chosenSuit}花色手牌（${toDiscard.length}张），封印该花色直到自己的下回合开始！`
       });
-      VoiceManager.getInstance().playSkillVoice('xiao', '降魔', player.id);
+      announceSkill(this.eventBus, player, '降魔', 'xiao');
   }
 
   /** 魈-降魔：检查花色是否被封印 */
@@ -2868,6 +2888,16 @@ export class SkillManager {
       const data = this.getData(p.id);
       if (data.sealedSuits && data.sealedSuits[suit]) return true;
     }
+    return false;
+  }
+
+  /** 转换牌和扣置牌主动使用时仍按实体原牌校验；弃置/扣置费用不属于使用。 */
+  private canUseCardsActively(player: PlayerState, cards: Card[]): boolean {
+    const sealed = cards.find(card => this.isSuitSealed(card.suit));
+    if (!sealed) return true;
+    this.eventBus.emit(GameEvent.Log, {
+      message: `【降魔】${player.name} 不能主动使用已封印花色的 ${getCardDetail(sealed)}，技能出牌取消。`,
+    });
     return false;
   }
 
@@ -2917,7 +2947,7 @@ export class SkillManager {
       visibleTo: [player.id],
       message: `【幽客】${player.name} 查看了 ${target.name} 的身份：${getRoleChineseName(target.role)}`,
     });
-    VoiceManager.getInstance().playSkillVoice('yelan', '幽客', player.id);
+    announceSkill(this.eventBus, player, '幽客', 'yelan');
     return true;
   }
 
@@ -3023,7 +3053,7 @@ export class SkillManager {
     this.eventBus.emit(GameEvent.Log, {
       message: `【花舞】${player.name} 判定3张牌：${judgeCards.map(c => getCardDetail(c)).join(', ')}`
     });
-    VoiceManager.getInstance().playSkillVoice('nilou', '花舞', player.id);
+    announceSkill(this.eventBus, player, '花舞', 'nilou');
 
     // 获得黑色牌
     if (blackCards.length > 0) {
@@ -3056,7 +3086,7 @@ export class SkillManager {
     this.eventBus.emit(GameEvent.Log, {
       message: `${player.name} 发动【莲步】，切换为"${data.nilouStance}"状态。`
     });
-    VoiceManager.getInstance().playSkillVoice('nilou', '莲步', player.id);
+    announceSkill(this.eventBus, player, '莲步', 'nilou');
     return true;
   }
 
@@ -3144,7 +3174,7 @@ export class SkillManager {
       this.eventBus.emit(GameEvent.Log, {
         message: `【佣兵】${player.name} 拼点获胜！获得 ${target.name} 的所有手牌，直到下回合开始为其承担伤害。`
       });
-      VoiceManager.getInstance().playSkillVoice('dehya', '佣兵', player.id);
+      announceSkill(this.eventBus, player, '佣兵', 'dehya');
     } else {
       this.eventBus.emit(GameEvent.Log, {
         message: `【佣兵】${player.name} 拼点失败。`
@@ -3176,6 +3206,7 @@ export class SkillManager {
       this.eventBus.emit(GameEvent.Log, {
         message: `【佣兵】${player.name} 返还 ${target.name} 的 ${toReturn.length} 张牌。`
       });
+      announceSkill(this.eventBus, player, '佣兵', 'dehya');
     }
 
     data.mercenaryActive = false;
@@ -3195,6 +3226,7 @@ export class SkillManager {
     this.eventBus.emit(GameEvent.Log, {
       message: `【佣兵】${dehya.name} 为 ${target.name} 承担 ${damage} 点伤害！`
     });
+    announceSkill(this.eventBus, dehya, '佣兵', 'dehya');
     await this.damageSystem.applyHpChange(dehya, -damage, null, target);
     return { protect: true, damage: 0 };
   }
@@ -3215,7 +3247,7 @@ export class SkillManager {
     this.eventBus.emit(GameEvent.Log, {
       message: `【鬃狮】${player.name} 对 ${source.name} 使用 ${getCardDetail(slash)}！`
     });
-    VoiceManager.getInstance().playSkillVoice('dehya', '鬃狮', player.id);
+    announceSkill(this.eventBus, player, '鬃狮', 'dehya');
 
     // 造成伤害
     await this.damageSystem.applyHpChange(source, -1, slash, player);
@@ -3258,7 +3290,7 @@ export class SkillManager {
         this.eventBus.emit(GameEvent.Log, {
           message: `【蛇蝎】${player.name} 将 ${getCardDetail(card)} 当【借刀杀人】使用！`
         });
-        VoiceManager.getInstance().playSkillVoice('nefur', '蛇蝎', player.id);
+        announceSkill(this.eventBus, player, '蛇蝎', 'nefur');
         return result;
       }
       return result;
@@ -3332,7 +3364,7 @@ export class SkillManager {
         result.returnCards = realTop ? [realTop] : [];
         data.revelationUsedThisTurn = true;
         this.eventBus.emit(GameEvent.Log, {
-          message: `【启喻】${player.name} 将原牌当作翻开的 ${getCardDetail(topCard)} 使用，获得了牌堆顶牌`
+          message: `【启喻】${player.name} 将原牌 ${getCardDetail(card)} 当作翻开的 ${getCardDetail(topCard)} 使用，获得了牌堆顶牌`
         });
         return result;
       }
@@ -3345,6 +3377,7 @@ export class SkillManager {
 
   /** 判断牌堆顶牌是否可以被主动打出（供启喻使用，防止AI死循环） */
   private canPlayTopCard(card: Card, player: PlayerState): boolean {
+    if (this.isSuitSealed(card.suit)) return false;
     if (card.type === 'Equipment') return true;
     if (card.name === '无中生有') return true;
     if (card.name === '桃') return player.hp < player.maxHp;
@@ -3418,7 +3451,7 @@ export class SkillManager {
     this.eventBus.emit(GameEvent.Log, {
       message: `【赤鬼】${player.name} 失去1点体力，获得【乐不思蜀】效果！`
     });
-    VoiceManager.getInstance().playSkillVoice('itto', '赤鬼', player.id);
+    announceSkill(this.eventBus, player, '赤鬼', 'itto');
 
     // 顶替现有的乐不思蜀
     player.judgeZone = player.judgeZone.filter(c => c.name !== '乐不思蜀');
@@ -3453,6 +3486,7 @@ export class SkillManager {
     this.eventBus.emit(GameEvent.Log, {
       message: `【天牛】${player.name} 手牌数(${player.handCards.length})<体力值(${player.hp})，免疫单体锦囊！`
     });
+    announceSkill(this.eventBus, player, '天牛', 'itto');
     return { intercepted: true };
   }
 
@@ -3536,7 +3570,7 @@ export class SkillManager {
       this.eventBus.emit(GameEvent.Log, {
         message: `【军师】${player.name} 视为使用【桃园结义】！`
       });
-      VoiceManager.getInstance().playSkillVoice('kokomi', '军师', player.id);
+      announceSkill(this.eventBus, player, '军师', 'kokomi');
       // 执行桃园结义效果
       await this.kokomiPeachGardenEffect(player);
     }
@@ -3570,6 +3604,7 @@ export class SkillManager {
       this.eventBus.emit(GameEvent.Log, {
         message: `【神巫】桃园结义回复体力总和为${totalHealed}，${source.name} 摸${totalHealed}张牌！`
       });
+      announceSkill(this.eventBus, source, '神巫', 'kokomi');
       this.deck.drawCards(source, totalHealed);
     }
   }
@@ -3580,7 +3615,7 @@ export class SkillManager {
     this.eventBus.emit(GameEvent.Log, {
       message: `【神巫】桃园结义回复体力总和为${totalHealed}，${source.name} 摸${totalHealed}张牌！`
     });
-    VoiceManager.getInstance().playSkillVoice('kokomi', '神巫', source.id);
+    announceSkill(this.eventBus, source, '神巫', 'kokomi');
     this.deck.drawCards(source, totalHealed);
   }
 
@@ -3622,7 +3657,7 @@ export class SkillManager {
 
     // 1. 从装备区选择一张装备牌
     const equipEntries = (Object.entries(player.equipZone) as [EquipmentType, Card | null][])
-      .filter(([, card]) => card !== null) as [EquipmentType, Card][];
+      .filter(([, card]) => card !== null && !this.isSuitSealed(card.suit)) as [EquipmentType, Card][];
     if (equipEntries.length === 0) return false;
 
     let chosenEntry: [EquipmentType, Card] | null = null;
@@ -3648,7 +3683,7 @@ export class SkillManager {
     this.eventBus.emit(GameEvent.Log, {
       message: `【回火】${player.name} 卸下装备区的 ${getCardDetail(equipCard)} 当【火攻】使用！`
     });
-    VoiceManager.getInstance().playSkillVoice('kinich', '回火', player.id);
+    announceSkill(this.eventBus, player, '回火', 'kinich');
 
     // 2. 创建虚拟火攻卡牌（含火元素，用于玛薇卡战争加成）
     const fireCard: Card = {
@@ -3752,7 +3787,7 @@ export class SkillManager {
       this.eventBus.emit(GameEvent.Log, {
         message: `【阿乔】${target.name} 进入连环状态！`
       });
-      VoiceManager.getInstance().playSkillVoice('kinich', '阿乔', source.id);
+      announceSkill(this.eventBus, source, '阿乔', 'kinich');
       this.eventBus.emit(GameEvent.ChainedStateChanged, {
         playerId: target.id, isChained: true,
       });
@@ -3768,7 +3803,7 @@ export class SkillManager {
       this.eventBus.emit(GameEvent.Log, {
         message: `【金鹏】${source.name} 需要再对 ${target.name} 使用一张花色不同的【杀】（当前杀花色：${slashCard.suit}）！`
       });
-      VoiceManager.getInstance().playSkillVoice('xiao', '金鹏', source.id);
+      announceSkill(this.eventBus, target, '金鹏', 'xiao');
 
     const sourceDriver = this.drivers.get(source.id)!;
     const extraSlash = await this.damageSystem.askForResponse(source, '杀', slashCard, source, sourceDriver);
@@ -3805,7 +3840,7 @@ export class SkillManager {
     this.eventBus.emit(GameEvent.Log, {
       message: `【价格】${source.name} 需要对 ${target.name} 再使用一张【杀】！`
     });
-    VoiceManager.getInstance().playSkillVoice('kinich', '价格', target.id);
+    announceSkill(this.eventBus, target, '价格', 'kinich');
 
     // 提示来源再打出一张杀
     const sourceDriver = this.drivers.get(source.id)!;
@@ -3863,7 +3898,7 @@ export class SkillManager {
     this.eventBus.emit(GameEvent.Log, {
       message: `【流泉】${player.name} 将一张手牌扣置为"泉"。`
     });
-    VoiceManager.getInstance().playSkillVoice('mualani', '流泉', player.id);
+    announceSkill(this.eventBus, player, '流泉', 'mualani');
     return true;
   }
 
@@ -3880,6 +3915,7 @@ export class SkillManager {
     this.eventBus.emit(GameEvent.Log, {
       message: `【流泉】${player.name} 收回了"泉"牌！`
     });
+    announceSkill(this.eventBus, player, '流泉', 'mualani');
 
     // 对距离1以内的一名角色造成1点火属性伤害
     const driver = this.drivers.get(player.id)!;
@@ -3922,7 +3958,7 @@ export class SkillManager {
     this.eventBus.emit(GameEvent.Log, {
       message: `【团结】${player.name} 发动团结，少摸1张牌！`
     });
-    VoiceManager.getInstance().playSkillVoice('mualani', '团结', player.id);
+    announceSkill(this.eventBus, player, '团结', 'mualani');
 
     // 选择至多2名角色进入连环
     const chainTargetIds: number[] = [];
@@ -4051,7 +4087,7 @@ export class SkillManager {
 
     if (data.kayeaMarkers.length > 0) {
       data.afternoonUsedThisTurn = true;
-      VoiceManager.getInstance().playSkillVoice('kaeya', '午后', player.id);
+      announceSkill(this.eventBus, player, '午后', 'kaeya');
       return true;
     }
     return false;
@@ -4064,14 +4100,16 @@ export class SkillManager {
     if (player.nextSlashDamageBonus > 0) return false;
     if (data.wineUsedThisTurn) return false; // 每回合限喝一次酒
 
-    const card = data.kayeaMarkers.pop()!;
+    const card = data.kayeaMarkers[data.kayeaMarkers.length - 1];
+    if (!this.canUseCardsActively(player, [card])) return false;
+    data.kayeaMarkers.pop();
     this.deck.sendToDiscard(card);
     player.nextSlashDamageBonus = 1;
     data.wineUsedThisTurn = true;
     this.eventBus.emit(GameEvent.Log, {
-      message: `【午后】${player.name} 消耗一个标记（${card.name}）当【酒】使用！剩余${data.kayeaMarkers.length}张。`
+      message: `【午后】${player.name} 消耗原牌 ${getCardDetail(card)} 当【酒】使用！剩余${data.kayeaMarkers.length}张。`
     });
-    VoiceManager.getInstance().playSkillVoice('kaeya', '午后', player.id);
+    announceSkill(this.eventBus, player, '午后', 'kaeya');
     return true;
   }
 
@@ -4162,7 +4200,7 @@ export class SkillManager {
       });
     }
     if (data.dilucMarkers.length > 0) {
-      VoiceManager.getInstance().playSkillVoice('diluc', '晨曦', player.id);
+      announceSkill(this.eventBus, player, '晨曦', 'diluc');
     }
   }
 
@@ -4196,7 +4234,7 @@ export class SkillManager {
     this.eventBus.emit(GameEvent.Log, {
       message: `【夜枭】${player.name} 弃置了${toDiscard.length}张手牌！本回合【杀】无次数限制且均视为【火杀】！`
     });
-    VoiceManager.getInstance().playSkillVoice('diluc', '夜枭', player.id);
+    announceSkill(this.eventBus, player, '夜枭', 'diluc');
     return true;
   }
 
@@ -4207,14 +4245,16 @@ export class SkillManager {
     if (player.nextSlashDamageBonus > 0) return false;
     if (data.wineUsedThisTurn) return false; // 每回合限喝一次酒
 
-    const card = data.dilucMarkers.pop()!;
+    const card = data.dilucMarkers[data.dilucMarkers.length - 1];
+    if (!this.canUseCardsActively(player, [card])) return false;
+    data.dilucMarkers.pop();
     this.deck.sendToDiscard(card);
     player.nextSlashDamageBonus = 1;
     data.wineUsedThisTurn = true;
     this.eventBus.emit(GameEvent.Log, {
-      message: `【晨曦】${player.name} 消耗一个标记（${card.name}）当【酒】使用！剩余${data.dilucMarkers.length}张。`
+      message: `【晨曦】${player.name} 消耗原牌 ${getCardDetail(card)} 当【酒】使用！剩余${data.dilucMarkers.length}张。`
     });
-    VoiceManager.getInstance().playSkillVoice('diluc', '晨曦', player.id);
+    announceSkill(this.eventBus, player, '晨曦', 'diluc');
     return true;
   }
 
@@ -4260,6 +4300,10 @@ export class SkillManager {
       const marker = this.consumeKaeyaMarker(playerId);
       if (marker) {
         this.deck.sendToDiscard(marker);
+        this.eventBus.emit(GameEvent.Log, {
+          message: `【午后】${player.name} 将原牌 ${getCardDetail(marker)} 当【酒】自救。`,
+        });
+        announceSkill(this.eventBus, player, '午后');
         if (player.nextSlashDamageBonus === 0) {
           player.nextSlashDamageBonus = 1;
           data.wineUsedThisTurn = true;
@@ -4271,6 +4315,10 @@ export class SkillManager {
       const marker = this.consumeDilucMarker(playerId);
       if (marker) {
         this.deck.sendToDiscard(marker);
+        this.eventBus.emit(GameEvent.Log, {
+          message: `【晨曦】${player.name} 将原牌 ${getCardDetail(marker)} 当【酒】自救。`,
+        });
+        announceSkill(this.eventBus, player, '晨曦');
         if (player.nextSlashDamageBonus === 0) {
           player.nextSlashDamageBonus = 1;
           data.wineUsedThisTurn = true;
@@ -4359,7 +4407,7 @@ export class SkillManager {
       });
     }
 
-    VoiceManager.getInstance().playSkillVoice('jean', '代理', player.id);
+    announceSkill(this.eventBus, player, '代理', 'jean');
     return true;
   }
 
@@ -4374,7 +4422,7 @@ export class SkillManager {
     this.eventBus.emit(GameEvent.Log, {
       message: `【蒲骑】${player.name} 跳过群体锦囊，摸一张牌。`
     });
-    VoiceManager.getInstance().playSkillVoice('jean', '蒲骑', player.id);
+    announceSkill(this.eventBus, player, '蒲骑', 'jean');
   }
 
   // ======================== 可莉技能 ========================
@@ -4432,7 +4480,7 @@ export class SkillManager {
     this.eventBus.emit(GameEvent.CardMovedToJudge, {
       playerId: player.id, cardName: card.name, cardSuit: card.suit, cardNumber: card.number, isBomb: true,
     });
-    VoiceManager.getInstance().playSkillVoice('klee', '炸鱼', player.id);
+    announceSkill(this.eventBus, player, '炸鱼', 'klee');
     return true;
   }
 
@@ -4457,7 +4505,7 @@ export class SkillManager {
       this.eventBus.emit(GameEvent.Log, {
         message: `💣【炸弹】爆炸！判定牌 ${judgeName} 与炸弹 ${bombName} 匹配，${player.name} 受到2点火属性伤害！`
       });
-      VoiceManager.getInstance().playSkillVoice('klee', '炸鱼', player.id);
+      announceSkill(this.eventBus, player, '炸鱼', 'klee');
 
       // 在弃置炸弹前检查禁闭
       const klee = this.allPlayers.find(p => p.id === bombPlacerId);
@@ -4507,7 +4555,7 @@ export class SkillManager {
     this.eventBus.emit(GameEvent.Log, {
       message: `【禁闭】${klee.name} 将武将牌翻面！下回合跳过。`
     });
-    VoiceManager.getInstance().playSkillVoice('klee', '禁闭', klee.id);
+    announceSkill(this.eventBus, klee, '禁闭', 'klee');
   }
 
   /** 传递炸弹到下一位存活玩家（该玩家不能已拥有炸弹） */
@@ -4723,10 +4771,6 @@ export class SkillManager {
       const nd = this.getData(neuv.id);
       nd.dragonUsedThisTurn = false;
     }
-    // 清除所有角色的封印花色（魈-降魔持续到下回合开始）
-    for (const [pid, d] of this.playerSkillData) {
-      if (d.sealedSuits) delete d.sealedSuits;
-    }
     // 清除恰斯卡-调停标记（目标回合结束时清除）
     for (const [pid, d] of this.playerSkillData) {
       if (d.chascaMediateTarget !== undefined && d.chascaMediateTarget === playerId) {
@@ -4793,7 +4837,7 @@ export class SkillManager {
     this.eventBus.emit(GameEvent.Log, {
       message: `【七星】${player.name} 与 ${target.name} 各恢复2点体力，各获得2枚玉璋标记！`
     });
-    VoiceManager.getInstance().playSkillVoice('keqing', '七星', player.id);
+    announceSkill(this.eventBus, player, '七星', 'keqing');
     return true;
   }
 
@@ -4825,7 +4869,7 @@ export class SkillManager {
       this.eventBus.emit(GameEvent.Log, {
         message: `【白鹭】${player.name} 手牌数(${player.handCards.length - drawCount})小于体力值(${player.hp})，摸${drawCount}张牌至${player.hp}张。`
       });
-      VoiceManager.getInstance().playSkillVoice('ayaka', '白鹭', player.id);
+      announceSkill(this.eventBus, player, '白鹭', 'ayaka');
     }
   }
 
@@ -4887,7 +4931,7 @@ export class SkillManager {
       this.eventBus.emit(GameEvent.Log, {
         message: `【月海】${player.name} 将武将牌翻面，从弃牌堆收回了${actualCount}张本回合打出的牌！`
       });
-      VoiceManager.getInstance().playSkillVoice('ganyu', '月海', player.id);
+      announceSkill(this.eventBus, player, '月海', 'ganyu');
   }
 
   // ======================== 申鹤技能 ========================
@@ -4929,7 +4973,7 @@ export class SkillManager {
       this.eventBus.emit(GameEvent.Log, {
         message: `【劈观】${source.name} 给 ${target.name} 添加了"冰翎"标记（需使用2张闪）！`
       });
-      VoiceManager.getInstance().playSkillVoice('shenhe', '劈观', source.id);
+      announceSkill(this.eventBus, source, '劈观', 'shenhe');
   }
 
   /** 检查目标是否有冰翎标记 */
@@ -4972,7 +5016,7 @@ export class SkillManager {
       this.eventBus.emit(GameEvent.Log, {
       message: `【北网】${nefur.name} 因 ${player.name} 流失体力摸了一张牌。`
     });
-    VoiceManager.getInstance().playSkillVoice('nefur', '北网', nefur.id);
+    announceSkill(this.eventBus, nefur, '北网', 'nefur');
     }
   }
 
@@ -5015,14 +5059,14 @@ export class SkillManager {
       this.eventBus.emit(GameEvent.Log, {
         message: `【灵使】${lauma.name}(${lauma.hp}HP) 替 ${partner.name}(${partner.hp}HP) 承受伤害！`
       });
-      VoiceManager.getInstance().playSkillVoice('lauma', '灵使', lauma.id);
+      announceSkill(this.eventBus, lauma, '灵使', 'lauma');
       return { redirected: true, newTarget: lauma };
     } else if (target.id === lauma.id && lauma.hp <= partner.hp) {
       // 搭档替菈乌玛承伤
       this.eventBus.emit(GameEvent.Log, {
         message: `【灵使】${partner.name}(${partner.hp}HP) 替 ${lauma.name}(${lauma.hp}HP) 承受伤害！`
       });
-      VoiceManager.getInstance().playSkillVoice('lauma', '灵使', lauma.id);
+      announceSkill(this.eventBus, lauma, '灵使', 'lauma');
       return { redirected: true, newTarget: partner };
     }
 
@@ -5115,7 +5159,7 @@ export class SkillManager {
     this.eventBus.emit(GameEvent.Log, {
       message: `【秘闻】${player.name} 查看了 ${target.name} 的一张手牌并进行了标记：${getCardDetail(markedCard)}`
     });
-    VoiceManager.getInstance().playSkillVoice('nefur', '秘闻', player.id);
+    announceSkill(this.eventBus, player, '秘闻', 'nefur');
     return true;
   }
 
@@ -5140,6 +5184,7 @@ export class SkillManager {
     this.eventBus.emit(GameEvent.Log, {
       message: `【秘闻】${player.name} 使用了被标记的牌，流失1点体力！`
     });
+    announceSkill(this.eventBus, nefur, '秘闻', 'nefur');
     await this.damageSystem.applyHealthLoss(player, 1, nefur.name);
   }
 
@@ -5162,6 +5207,7 @@ export class SkillManager {
     this.eventBus.emit(GameEvent.Log, {
       message: `【秘闻】${player.name} 弃置了被标记的牌，须再弃置一张牌！`
     });
+    announceSkill(this.eventBus, nefur, '秘闻', 'nefur');
 
     // 目标须再弃置一张牌
     if (player.handCards.length > 0) {
@@ -5255,7 +5301,7 @@ export class SkillManager {
     this.eventBus.emit(GameEvent.Log, {
       message: `【咏月】${player.name} 弃置了2张牌，${target.name} 摸2张牌，${player.name} 回复1点体力(HP:${player.hp}/${player.maxHp})`
     });
-    VoiceManager.getInstance().playSkillVoice('lauma', '咏月', player.id);
+    announceSkill(this.eventBus, player, '咏月', 'lauma');
     return true;
   }
 
@@ -5282,7 +5328,7 @@ export class SkillManager {
     this.eventBus.emit(GameEvent.Log, {
       message: `【灵使】${player.name} 与 ${target.name} 建立"霜月"标记！${relation}。持续到${player.name}的下回合开始。`
     });
-    VoiceManager.getInstance().playSkillVoice('lauma', '灵使', player.id);
+    announceSkill(this.eventBus, player, '灵使', 'lauma');
     return true;
   }
 
@@ -5353,7 +5399,7 @@ export class SkillManager {
     this.eventBus.emit(GameEvent.Log, {
       message: `【残魂】${player.name} 失去了1点体力，获得了 ${deadTarget.name} 的技能【${chosenSkill.name}】！持续到${player.name}的下回合开始。`
     });
-    VoiceManager.getInstance().playSkillVoice('olorun', '残魂', player.id);
+    announceSkill(this.eventBus, player, '残魂', 'olorun');
 
     // 将偷来的技能注册到当前玩家的技能列表中
     // 注意：这需要在getSkills中处理
@@ -5393,10 +5439,11 @@ export class SkillManager {
     }
 
     const driver = this.drivers.get(player.id)!;
-    const cardIdx = await driver.promptSelectCard?.(player, '【庇笛】选择一张手牌当【闪电】打出', () => true, ctx) ?? -1;
+    const cardIdx = await driver.promptSelectCard?.(player, '【庇笛】选择一张手牌当【闪电】打出', card => !this.isSuitSealed(card.suit), ctx) ?? -1;
     if (cardIdx < 0 || cardIdx >= player.handCards.length) return false;
 
     const card = player.handCards[cardIdx];
+    if (!this.canUseCardsActively(player, [card])) return false;
     data.lightningUsedThisTurn = true;
 
     // 创建虚拟闪电卡牌并在玩家判定区使用
@@ -5415,7 +5462,7 @@ export class SkillManager {
     this.eventBus.emit(GameEvent.Log, {
       message: `【庇笛】${player.name} 将 ${getCardDetail(card)} 当【闪电】打入自己的判定区！`
     });
-    VoiceManager.getInstance().playSkillVoice('olorun', '庇笛', player.id);
+    announceSkill(this.eventBus, player, '庇笛', 'olorun');
     return true;
   }
 
@@ -5464,7 +5511,7 @@ export class SkillManager {
     this.eventBus.emit(GameEvent.Log, {
       message: `【萨满】${player.name} 预言了 ${suitNames[idx]} 花色。`
     });
-    VoiceManager.getInstance().playSkillVoice('citlali', '萨满', player.id);
+    announceSkill(this.eventBus, player, '萨满', 'citlali');
     return { suit: predictedSuit, predicted: true };
   }
 
@@ -5477,6 +5524,7 @@ export class SkillManager {
 
     const predicted = data._shamanPrediction;
     delete data._shamanPrediction;
+    announceSkill(this.eventBus, citlali, '萨满', 'citlali');
 
     if (predicted === actualSuit) {
       citlali.hp = Math.min(citlali.maxHp, citlali.hp + 1);
@@ -5518,7 +5566,7 @@ export class SkillManager {
     this.eventBus.emit(GameEvent.Log, {
       message: `【记忆】${citlali.name} 用上次判定牌 ${getCardDetail(lastCard)} 替换了本次判定牌！`
     });
-    VoiceManager.getInstance().playSkillVoice('citlali', '记忆', citlali.id);
+    announceSkill(this.eventBus, citlali, '记忆', 'citlali');
     return { modified: true, card: lastCard };
   }
 
@@ -5595,7 +5643,7 @@ export class SkillManager {
     this.eventBus.emit(GameEvent.Log, {
       message: `【写信】${player.name} 将一张牌扣置于 ${target.name} 的武将牌上，本回合对其出杀无视距离！`
     });
-    VoiceManager.getInstance().playSkillVoice('varka', '写信', player.id);
+    announceSkill(this.eventBus, player, '写信', 'varka');
     return true;
   }
 
@@ -5606,7 +5654,7 @@ export class SkillManager {
     if (dist > 1) {
       this.deck.drawCards(source, 1);
       this.eventBus.emit(GameEvent.Log, { message: `【远征】${source.name} 对距离>1的 ${target.name} 使用了【杀】，摸1张牌。` });
-      VoiceManager.getInstance().playSkillVoice('varka', '远征', source.id);
+      announceSkill(this.eventBus, source, '远征', 'varka');
     }
   }
 
@@ -5623,7 +5671,7 @@ export class SkillManager {
     const discard = source.handCards.splice(cardIdx, 1)[0];
     this.deck.sendToDiscard(discard);
     this.eventBus.emit(GameEvent.Log, { message: `【北风】${source.name} 弃置 ${getCardDetail(discard)}，此【杀】不计次数！` });
-    VoiceManager.getInstance().playSkillVoice('varka', '北风', source.id);
+    announceSkill(this.eventBus, source, '北风', 'varka');
     return true;
   }
 
@@ -5697,7 +5745,7 @@ export class SkillManager {
     this.eventBus.emit(GameEvent.Log, {
       message: `【炼金】${player.name} 将 ${getCardDetail(card1)}+${getCardDetail(card2)} 炼成虚拟${equipType === EquipmentType.Weapon ? '武器' : '防具'}，装备给 ${target.name}！`
     });
-    VoiceManager.getInstance().playSkillVoice('albedo', '炼金', player.id);
+    announceSkill(this.eventBus, player, '炼金', 'albedo');
     return true;
   }
 
@@ -5726,7 +5774,7 @@ export class SkillManager {
     if (player.heroId !== 'philins' || player.isDead) return;
     this.deck.drawCards(player, 2);
     this.eventBus.emit(GameEvent.Log, { message: `【长茔】${player.name} 额外摸2张牌！` });
-    VoiceManager.getInstance().playSkillVoice('philins', '长茔', player.id);
+    announceSkill(this.eventBus, player, '长茔', 'philins');
   }
 
   /** 菲林斯-灯妖：回合开始时检查 */
@@ -5737,7 +5785,7 @@ export class SkillManager {
     if (player.hp === aliveCount) {
       data.philinsLanternActive = true;
       this.eventBus.emit(GameEvent.Log, { message: `【灯妖】${player.name} 体力值(${player.hp})=存活角色数(${aliveCount})，本回合使角色濒死时将立即阵亡！` });
-      VoiceManager.getInstance().playSkillVoice('philins', '灯妖', player.id);
+      announceSkill(this.eventBus, player, '灯妖', 'philins');
     } else {
       data.philinsLanternActive = false;
     }
@@ -5763,7 +5811,7 @@ export class SkillManager {
       this.eventBus.emit(GameEvent.Log, {
         message: `【机娘】${player.name} 打出 ${getCardDetail(cardJustPlayed)}，点数按 ${modNum} 计算。`,
       });
-      VoiceManager.getInstance().playSkillVoice('inev', '机娘', player.id);
+      announceSkill(this.eventBus, player, '机娘', 'inev');
     }
     const data = this.getData(player.id);
     const lastNumber = data.inevLastCardNumber;
@@ -5773,7 +5821,7 @@ export class SkillManager {
       this.deck.drawCards(player, 2);
       data.inevMirrorTriggered = true;
       this.eventBus.emit(GameEvent.Log, { message: `【破镜】${player.name} 连续两张点数之和为11！摸2张牌。` });
-      VoiceManager.getInstance().playSkillVoice('inev', '破镜', player.id);
+      announceSkill(this.eventBus, player, '破镜', 'inev');
     }
     data.inevLastCardNumber = cardJustPlayed.number;
   }
@@ -5820,7 +5868,7 @@ export class SkillManager {
     this.eventBus.emit(GameEvent.Log, {
       message: `【巡林】${player.name} 观看了牌堆顶${topCards.length}张牌：${topCards.map(c => getCardDetail(c)).join('、')}`
     });
-    VoiceManager.getInstance().playSkillVoice('tighnari', '巡林', player.id);
+    announceSkill(this.eventBus, player, '巡林', 'tighnari');
 
     // 分配基本牌（逐张询问目标，卡牌窗口保持可见；仅限队友）
     const myFaction = (player as any).faction as string | undefined;
@@ -5876,7 +5924,7 @@ export class SkillManager {
     if (!target) return false;
     target.hp = Math.min(target.maxHp, target.hp + 1);
     this.eventBus.emit(GameEvent.Log, { message: `【生论】${target.name} 也回复了1点体力！HP: ${target.hp}/${target.maxHp}` });
-    VoiceManager.getInstance().playSkillVoice('tighnari', '生论', player.id);
+    announceSkill(this.eventBus, player, '生论', 'tighnari');
     this.eventBus.emit(GameEvent.HpChanged, { playerId: target.id, newHp: target.hp, maxHp: target.maxHp, delta: 1, isDamage: false });
     return true;
   }
@@ -5932,7 +5980,7 @@ export class SkillManager {
         target.equipZone[slot] = null;
         this.deck.sendToDiscard(equip);
         this.eventBus.emit(GameEvent.Log, { message: `【风纪】${source.name} 弃置了 ${target.name} 的 ${getCardDetail(equip)}！` });
-        VoiceManager.getInstance().playSkillVoice('cyno', '风纪', source.id);
+        announceSkill(this.eventBus, source, '风纪', 'cyno');
         return;
       }
     }
@@ -5982,14 +6030,14 @@ export class SkillManager {
     // 社奉：绫人获得双方拼点牌（如果是绫人参与）
     player.handCards.push(myCard, theirCard);
     this.eventBus.emit(GameEvent.Log, { message: `【社奉】${player.name} 获得了双方拼点的牌！` });
-    VoiceManager.getInstance().playSkillVoice('ayato', '社奉', player.id);
+    announceSkill(this.eventBus, player, '社奉', 'ayato');
 
     data.ayatoHeadUsed = true;
     const diff = Math.abs(myNum - theirNum);
     if (diff < 4) {
       data.ayatoMultiTarget = true;
       this.eventBus.emit(GameEvent.Log, { message: `【家主】差值${diff}<4！${player.name} 下一张手牌可额外选择任意个合法目标！` });
-      VoiceManager.getInstance().playSkillVoice('ayato', '家主', player.id);
+      announceSkill(this.eventBus, player, '家主', 'ayato');
     }
     return true;
   }
@@ -5999,7 +6047,7 @@ export class SkillManager {
     if (player.heroId !== 'ayato') return;
     player.handCards.push(myCard, theirCard);
     this.eventBus.emit(GameEvent.Log, { message: `【社奉】${player.name} 获得了双方拼点的牌！` });
-    VoiceManager.getInstance().playSkillVoice('ayato', '社奉', player.id);
+    announceSkill(this.eventBus, player, '社奉', 'ayato');
   }
 
   /** 神里绫人：下张手牌是否可多目标 */
@@ -6030,7 +6078,7 @@ export class SkillManager {
     if (handCount > handLimit) {
       data.varesaFeastBonus = handCount - handLimit;
       this.eventBus.emit(GameEvent.Log, { message: `【豪宴】${player.name} 手牌数(${handCount})>手牌上限(${handLimit})，下回合额外摸${data.varesaFeastBonus}张牌！` });
-      VoiceManager.getInstance().playSkillVoice('varesa', '豪宴', player.id);
+      announceSkill(this.eventBus, player, '豪宴', 'varesa');
     } else {
       data.varesaFeastBonus = 0;
     }
@@ -6052,7 +6100,7 @@ export class SkillManager {
     const discard = player.handCards.splice(idx, 1)[0];
     this.deck.sendToDiscard(discard);
     this.eventBus.emit(GameEvent.Log, { message: `【牛劲】${player.name} 额外弃置了 ${getCardDetail(discard)}。` });
-    VoiceManager.getInstance().playSkillVoice('varesa', '牛劲', player.id);
+    announceSkill(this.eventBus, player, '牛劲', 'varesa');
   }
 
   /** 瓦雷莎：获取手牌上限 */
@@ -6088,7 +6136,7 @@ export class SkillManager {
       data.chascaBeyondReady = false;
       data.chascaBeyondActive = true;
       this.eventBus.emit(GameEvent.Log, { message: `【超越】${player.name} 上回合未出杀/决斗，本回合出杀次数+2！` });
-      VoiceManager.getInstance().playSkillVoice('chasca', '超越', player.id);
+      announceSkill(this.eventBus, player, '超越', 'chasca');
     }
   }
 
@@ -6132,7 +6180,7 @@ export class SkillManager {
     this.eventBus.emit(GameEvent.Log, {
       message: `【调停】${player.name} 弃置了 ${getCardDetail(card)}，标记 ${target.name}！该角色回合内使用杀/决斗时将先受1点伤害。`
     });
-    VoiceManager.getInstance().playSkillVoice('chasca', '调停', player.id);
+    announceSkill(this.eventBus, player, '调停', 'chasca');
     return true;
   }
 
@@ -6148,7 +6196,7 @@ export class SkillManager {
         this.eventBus.emit(GameEvent.Log, {
           message: `【调停】${target.name} 使用了杀/决斗，先受到 ${p.name} 的1点伤害！HP: ${target.hp}/${target.maxHp}`
         });
-        VoiceManager.getInstance().playSkillVoice('chasca', '调停', p.id);
+        announceSkill(this.eventBus, p, '调停', 'chasca');
         return true;
       }
     }
@@ -6197,57 +6245,60 @@ export class SkillManager {
     const isBasic = magicCard.type === CardType.Basic;
 
     this.eventBus.emit(GameEvent.Log, { message: `【魔术】${player.name} 将一张牌背面朝上置于桌面！` });
-    this.eventBus.emit(GameEvent.CardRevealed, { playerId: player.id, card: magicCard, cardName: '???' });
-    VoiceManager.getInstance().playSkillVoice('lyney', '魔术', player.id);
+    this.eventBus.emit(GameEvent.CardRevealed, { playerId: player.id, cardName: '???' });
+    announceSkill(this.eventBus, player, '魔术', 'lyney');
 
     data.lyneyMagicUsed = true;
     let wrongCount = 0;
 
-    // 其他角色依次猜测
-    const others = getAlivePlayers(this.allPlayers).filter(p => p.id !== player.id);
-    const startIdx = this.allPlayers.indexOf(player);
+    let transferred = false;
+    try {
+      // 其他角色依次猜测，暗置牌在所有人作答前保持隐藏。
+      const order = ctx.turnOrder?.length ? ctx.turnOrder : this.allPlayers.map(p => p.id);
+      const sourceIndex = order.indexOf(player.id);
+      const rotatedOrder = [...order.slice(sourceIndex + 1), ...order.slice(0, sourceIndex)];
+      const others = rotatedOrder.map(id => this.allPlayers.find(p => p.id === id))
+        .filter((other): other is PlayerState => !!other && !other.isDead && other.id !== player.id);
+      for (const other of others) {
+        if (other.isDead) continue;
+        const otherDriver = this.drivers.get(other.id)!;
+        const otherAny = otherDriver as any;
+        const guess = await otherAny.promptMagicGuess?.(other, this.buildContext(other.id));
+        const guessedBasic = typeof guess === 'boolean' ? guess : (Math.random() > 0.5);
+        const isCorrect = isBasic === guessedBasic;
 
-    for (const other of others) {
-      if (other.isDead) continue;
-      const otherDriver = this.drivers.get(other.id)!;
-      const otherAny = otherDriver as any;
-      // 请角色猜测
-      const guess = await otherAny.promptMagicGuess?.(other, this.buildContext(other.id));
-      // guess: true=基本牌, false=非基本牌
-      const guessedBasic = guess !== undefined ? guess : (Math.random() > 0.5); // 默认随机
-      const isCorrect = (isBasic && guessedBasic) || (!isBasic && !guessedBasic);
-
-      if (isCorrect) {
-        other.hp = Math.min(other.maxHp, other.hp + 1);
-        this.eventBus.emit(GameEvent.HpChanged, { playerId: other.id, newHp: other.hp, maxHp: other.maxHp, delta: 1, isDamage: false });
-        this.eventBus.emit(GameEvent.Log, { message: `${other.name} 猜对了！回复1点体力。HP: ${other.hp}/${other.maxHp}` });
-      } else {
-        await this.damageSystem.applyHealthLoss(other, 1, player.name);
-        this.eventBus.emit(GameEvent.Log, { message: `${other.name} 猜错了！流失1点体力。HP: ${other.hp}/${other.maxHp}` });
-        wrongCount++;
+        if (isCorrect) {
+          other.hp = Math.min(other.maxHp, other.hp + 1);
+          this.eventBus.emit(GameEvent.HpChanged, { playerId: other.id, newHp: other.hp, maxHp: other.maxHp, delta: 1, isDamage: false });
+          this.eventBus.emit(GameEvent.Log, { message: `${other.name} 猜对了！回复1点体力。HP: ${other.hp}/${other.maxHp}` });
+        } else {
+          await this.damageSystem.applyHealthLoss(other, 1, player.name);
+          this.eventBus.emit(GameEvent.Log, { message: `${other.name} 猜错了！流失1点体力。HP: ${other.hp}/${other.maxHp}` });
+          wrongCount++;
+        }
       }
-    }
 
-    // 摸X张牌
-    if (wrongCount > 0) {
-      this.deck.drawCards(player, wrongCount);
-      this.eventBus.emit(GameEvent.Log, { message: `【魔术】猜错角色数: ${wrongCount}，${player.name} 摸${wrongCount}张牌。` });
-    }
+      this.eventBus.emit(GameEvent.CardRevealed, { playerId: player.id, card: magicCard, cardName: magicCard.name });
+      // 摸X张牌
+      if (wrongCount > 0) {
+        this.deck.drawCards(player, wrongCount);
+        this.eventBus.emit(GameEvent.Log, { message: `【魔术】猜错角色数: ${wrongCount}，${player.name} 摸${wrongCount}张牌。` });
+      }
 
-    // 选择一名角色交出此牌
-    const aliveOthers = getAlivePlayers(this.allPlayers).filter(p => p.id !== player.id);
-    const targetId = await driver.promptTarget(player, aliveOthers.map(p => p.id), '魔术-将牌交给谁？', ctx);
-    if (targetId !== null && targetId !== undefined) {
-      const target = aliveOthers.find(p => p.id === targetId);
-      if (target) {
+      // 取消交牌时收回原牌，阵亡或终局中断时回收至弃牌堆。
+      const aliveOthers = getAlivePlayers(this.allPlayers).filter(p => p.id !== player.id);
+      const targetId = await driver.promptTarget(player, aliveOthers.map(p => p.id), '魔术-将牌交给谁？', this.buildContext(player.id));
+      const target = aliveOthers.find(p => p.id === targetId) ?? player;
+      if (!target.isDead) {
         target.handCards.push(magicCard);
-        this.eventBus.emit(GameEvent.Log, { message: `${player.name} 将 ${getCardDetail(magicCard)} 交给了 ${target.name}。` });
+        transferred = true;
+        this.eventBus.emit(GameEvent.Log, { message: `${player.name} 将 ${getCardDetail(magicCard)} ${target === player ? '收回手牌' : `交给了 ${target.name}`}。` });
       }
-    } else {
-      player.handCards.push(magicCard);
-    }
 
-    return true;
+      return true;
+    } finally {
+      if (!transferred) this.deck.sendToDiscard(magicCard);
+    }
   }
 
   /** 林尼-奇迹：手牌首次为0时触发 */
@@ -6260,7 +6311,7 @@ export class SkillManager {
       const drawCount = player.maxHp;
       this.deck.drawCards(player, drawCount);
       this.eventBus.emit(GameEvent.Log, { message: `【奇迹】${player.name} 手牌为0，摸牌至体力上限（${drawCount}张）！` });
-      VoiceManager.getInstance().playSkillVoice('lyney', '奇迹', player.id);
+      announceSkill(this.eventBus, player, '奇迹', 'lyney');
     }
   }
 
@@ -6311,7 +6362,7 @@ export class SkillManager {
       const tData = this.getData(target.id);
       tData.naviaNoSlash = true;
       this.eventBus.emit(GameEvent.Log, { message: `【说服】${player.name} 交给 ${target.name} 一张牌，${target.name} 下回合不能使用【杀】。` });
-      VoiceManager.getInstance().playSkillVoice('navia', '说服', player.id);
+      announceSkill(this.eventBus, player, '说服', 'navia');
     } else {
       // 效果2：选一名有手牌的角色，获得其一张牌，其下回合不能成为杀目标
       const handOwners = getAlivePlayers(this.allPlayers).filter(p => p.id !== player.id && p.handCards.length > 0);
@@ -6329,7 +6380,7 @@ export class SkillManager {
       const tData = this.getData(target.id);
       tData.naviaNoSlashTarget = true;
       this.eventBus.emit(GameEvent.Log, { message: `【说服】${player.name} 获得了 ${target.name} 的一张牌，${target.name} 下回合不能成为【杀】的目标。` });
-      VoiceManager.getInstance().playSkillVoice('navia', '说服', player.id);
+      announceSkill(this.eventBus, player, '说服', 'navia');
     }
     return true;
   }
@@ -6371,7 +6422,7 @@ export class SkillManager {
     this.eventBus.emit(GameEvent.Log, {
       message: `【决斗】${player.name} 从牌堆摸到了 ${getCardDetail(drawn)}（点数${duelValue}），本回合点数≥${duelValue}的手牌可当【决斗】打出！`
     });
-    VoiceManager.getInstance().playSkillVoice('clorinde', '决斗', player.id);
+    announceSkill(this.eventBus, player, '决斗', 'clorinde');
     return true;
   }
 
@@ -6381,7 +6432,7 @@ export class SkillManager {
     data.clorindeTroupeUsed = true;
     this._clorindeTroupeActive = true;
     this.eventBus.emit(GameEvent.Log, { message: `【剧团】${player.name} 禁用了全场所有角色的技能！` });
-    VoiceManager.getInstance().playSkillVoice('clorinde', '剧团', player.id);
+    announceSkill(this.eventBus, player, '剧团', 'clorinde');
     return true;
   }
 
@@ -6427,7 +6478,7 @@ export class SkillManager {
     target.hp = Math.min(target.maxHp, target.hp + 1);
     this.eventBus.emit(GameEvent.HpChanged, { playerId: target.id, newHp: target.hp, maxHp: target.maxHp, delta: 1, isDamage: false });
     this.eventBus.emit(GameEvent.Log, { message: `【护士】${player.name} 弃置【桃】令 ${target.name} 回复1点体力。HP: ${target.hp}/${target.maxHp}` });
-    VoiceManager.getInstance().playSkillVoice('sigewinne', '护士', player.id);
+    announceSkill(this.eventBus, player, '护士', 'sigewinne');
     return true;
   }
 

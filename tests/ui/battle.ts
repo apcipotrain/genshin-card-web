@@ -16,6 +16,10 @@ import { createPlayer } from '../../src/core/Player';
 import { DeckManager } from '../../src/core/DeckManager';
 import { EventBus } from '../../src/core/EventBus';
 import { EquipEffectManager } from '../../src/core/EquipEffectManager';
+import { CardEffectManager } from '../../src/core/CardEffectManager';
+import { DamageSystem } from '../../src/core/DamageSystem';
+import { SkillManager } from '../../src/core/skills/SkillManager';
+import { AIDriver } from '../../src/ai/AIDriver';
 import { CARD_DATA } from '../../src/data/CardData';
 import { getHeroById } from '../../src/data/heroes';
 import { Faction, GamePhase, GenderType, RoleType } from '../../src/core/types';
@@ -83,6 +87,15 @@ function reset() {
   page.addLog('固定八人场景：验证动作展示、五谷丰登和倒计时。');
   status('场景已就绪');
 }
+function playContext() {
+  const drivers = new Map(page.players.map((player: any) =>
+    [player.id, player.id === 0 ? page.humanDriver : new AIDriver(player.id)]));
+  const damage = new DamageSystem(page.deck, page.eventBus, drivers as any, page.players);
+  const equip = new EquipEffectManager(page.deck, page.eventBus, damage, drivers as any, page.players);
+  const effects = new CardEffectManager(page.deck, page.eventBus, damage, equip, drivers as any, page.players);
+  effects.skillManager = new SkillManager(page.deck, page.eventBus, damage, drivers as any, page.players) as any;
+  return { players: page.players, currentPlayerId: 0, playTargets: effects.getPlayTargetPlans(page.players[0]), activeSkills: [] };
+}
 function button(label: string, action: () => void) {
   const button = document.createElement('button'); button.textContent = label;
   button.style.cssText = 'border:1px solid #9ab7a8;background:white;color:#234f42;border-radius:4px;padding:5px 8px;font-size:12px;cursor:pointer';
@@ -104,8 +117,39 @@ button('技能发动', () => { page.showSkillFloatAnimation(0, '劈观'); page.s
 button('出牌按钮', () => {
   page.closeTableInteraction(); page.clearGraceCards();
   page.humanDriver.cancelInteraction();
-  void page.humanDriver.promptPlayCard(page.players[0], { players: page.players }).then((index: number) => status(`出牌阶段已提交：${index}`)).catch(reportFailure);
+  void page.humanDriver.promptPlayCard(page.players[0], playContext()).then((index: number) => status(`出牌阶段已提交：${index}`)).catch(reportFailure);
   status('选中一张牌后，确认与取消应在同一水平线上；取消选择不会结束回合');
+});
+function startSkillScenario(heroId: string, handNames: string[]): void {
+  reset();
+  page.mode = 'pve';
+  page.el.dataset.mode = 'pve';
+  page.players = [heroId, 'jean', 'shenhe'].map((id, index) => {
+    const hero = getHeroById(id)!;
+    const player = createPlayer(index, index === 0 ? '测试玩家' : hero.name, id, hero.name,
+      hero.gender === 'male' ? GenderType.Male : GenderType.Female, hero.maxHp, hero.region);
+    player.faction = index === 0 ? Faction.Ally : Faction.Enemy;
+    return player;
+  });
+  page.initGameCore();
+  page.players[0].handCards = handNames.map(name => {
+    const preferred = page.deck.drawPile.filter((card: any) => card.name === name)
+      .sort((a: any, b: any) => b.number - a.number)[0];
+    const index = page.deck.drawPile.indexOf(preferred);
+    return page.deck.drawPile.splice(index, 1)[0];
+  });
+  page.flowController.turnDelayMs = 0;
+  page.flowController.aiActionDelayMs = 0;
+  page.renderBattlefield();
+  void page.flowController.startGame(0, [0, 1, 2]).catch(reportFailure);
+}
+button('林尼魔术实机', () => {
+  startSkillScenario('lyney', ['杀', '桃']);
+  status('实际对局流程：点击魔术，选择一张杀，等待猜牌后交出原牌，再恢复普通出牌');
+});
+button('克洛琳德转换实机', () => {
+  startSkillScenario('clorinde', ['闪', '桃']);
+  status('点击决斗技能，再选高点数闪作为决斗，检查原牌花色点数、技能日志和15秒读条');
 });
 button('寒冰剑效果', () => {
   page.closeTableInteraction(); page.humanDriver.cancelInteraction();

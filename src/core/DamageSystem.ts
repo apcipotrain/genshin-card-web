@@ -1,3 +1,4 @@
+import { announceSkill, logCardConversion } from './BattleLog';
 // ============================================================
 // DamageSystem.ts — 伤害/濒死/阵亡/奖惩系统
 // ============================================================
@@ -6,7 +7,7 @@ import {
   PlayerState, Card, RoleType, EquipmentType, IPlayerDriver, GameContextSnapshot
 } from './types';
 import { GameEvent } from './types';
-import { isSlash } from './Card';
+import { getCardDetail, isSlash } from './Card';
 import { getRoleChineseName } from './Player';
 import { DeckManager } from './DeckManager';
 import { EventBus } from './EventBus';
@@ -83,7 +84,7 @@ export class DamageSystem {
     if (amount < 0) {
       // 夜兰-络命：造成伤害视为体力流失
       if (source && this.skillManager && this.skillManager.isYelanDamageHealthLoss(source)) {
-        VoiceManager.getInstance().playSkillVoice('yelan', '络命', source.id);
+        announceSkill(this.eventBus, source, '络命', 'yelan');
         await this.applyHealthLoss(target, Math.abs(amount), source.name);
         return;
       }
@@ -95,7 +96,7 @@ export class DamageSystem {
         this.eventBus.emit(GameEvent.Log, {
           message: `【琉金】${target.name} 免疫火属性伤害！`
         });
-        VoiceManager.getInstance().playSkillVoice('yoimiya', '琉金', target.id);
+        announceSkill(this.eventBus, target, '琉金', 'yoimiya');
         return; // 不受到火属性伤害
       }
 
@@ -107,6 +108,9 @@ export class DamageSystem {
           this.eventBus.emit(GameEvent.Log, {
             message: `【战争】火属性伤害+${fireBonus}！`
           });
+          const mavuika = source.heroId === 'mavuika' ? source
+            : this.allPlayers.find(player => !player.isDead && player.heroId === 'mavuika');
+          if (mavuika) announceSkill(this.eventBus, mavuika, '战争', 'mavuika');
         }
       }
 
@@ -162,6 +166,7 @@ export class DamageSystem {
       if (this.naviaRoseHandler && target.heroId === 'navia') {
         const damageRef = { value: positiveDamage };
         this.naviaRoseHandler(target, damageRef);
+        if (damageRef.value < positiveDamage) announceSkill(this.eventBus, target, '刺玫', 'navia');
         positiveDamage = damageRef.value;
       }
 
@@ -309,7 +314,7 @@ export class DamageSystem {
     // 菲林斯-灯妖：若source有灯妖激活，濒死立即阵亡（跳过求桃）
     if (source && (this.skillManager as any)?.isPhilinsLanternActive?.(source)) {
       this.eventBus.emit(GameEvent.Log, { message: `【灯妖】${source.name} 使 ${dyingPlayer.name} 立即阵亡（跳过求桃）！` });
-      VoiceManager.getInstance().playSkillVoice('philins', '灯妖', source.id);
+      announceSkill(this.eventBus, source, '灯妖', 'philins');
       this.executeDeath(dyingPlayer, source);
       return;
     }
@@ -355,8 +360,9 @@ export class DamageSystem {
               }
               dyingPlayer.hp++;
               this.eventBus.emit(GameEvent.Log, {
-                message: `${dyingPlayer.name} 发动【吟游】，将 ${cardCount} 张手牌当【酒】自救！`
+                message: `${dyingPlayer.name} 发动【吟游】，将 ${cardCount} 张手牌（${cards.map(getCardDetail).join('、')}）当【酒】自救！`
               });
+              announceSkill(this.eventBus, rescuer, '吟游');
               continue;
             }
           }
@@ -567,10 +573,13 @@ export class DamageSystem {
       // 响应牌不经过 CardEffectManager.handleActivePlay，需要在这里补播普通牌语音。
       VoiceManager.getInstance().playCardVoice(target.gender, cardName);
 
-      // 妮露-水环：黑色牌当闪使用时触发语音
-      if (target.heroId === 'nilou' && cardName === '闪' &&
-          (response.suit === 'Spade' || response.suit === 'Club')) {
-        VoiceManager.getInstance().playSkillVoice('nilou', '水环', target.id);
+      // Drivers return the physical card. Log both that card and its response role.
+      if (target.heroId === 'nilou' && response.name !== cardName &&
+          ((cardName === '闪' && (response.suit === 'Spade' || response.suit === 'Club')) ||
+           (cardName === '杀' && (response.suit === 'Heart' || response.suit === 'Diamond')))) {
+        const skillName = cardName === '闪' ? '水环' : '水月';
+        logCardConversion(this.eventBus, target, skillName, [response], cardName);
+        announceSkill(this.eventBus, target, skillName);
       }
 
       this.eventBus.emit(GameEvent.CardResponded, {

@@ -1,3 +1,4 @@
+import { announceSkill } from './BattleLog';
 // ============================================================
 // GameFlowController.ts — 游戏回合/阶段流转控制器
 // ============================================================
@@ -17,7 +18,6 @@ import { getHandLimit } from './Player';
 import { getCardDetail } from './Card';
 import { findNextAlivePlayer } from './DistanceCalc';
 import { SuitType, ElementType, Faction } from './types';
-import { VoiceManager } from '../audio/VoiceManager';
 import { GameResolutionEnded, GameSession, GameSessionCancelled } from './GameSession';
 
 export class GameFlowController {
@@ -482,7 +482,7 @@ export class GameFlowController {
           this.eventBus.emit(GameEvent.Log, {
             message: `【豪宴】${player.name} 摸牌数+${varesaDrawBonus}，共摸${drawCount}张。`
           });
-          VoiceManager.getInstance().playSkillVoice('varesa', '豪宴', player.id);
+          announceSkill(this.eventBus, player, '豪宴', 'varesa');
         }
       }
       this.deck.drawCards(player, drawCount);
@@ -710,7 +710,7 @@ export class GameFlowController {
     };
 
     this.eventBus.emit(GameEvent.Log, { message: `【黑曜】${citlali.name} 与 ${judgeTarget.name} 进行决斗！对方每回合需打出两张【杀】！` });
-    VoiceManager.getInstance().playSkillVoice('citlali', '黑曜', citlali.id);
+    announceSkill(this.eventBus, citlali, '黑曜', 'citlali');
     this.eventBus.emit(GameEvent.CardTargeted, { sourceId: citlali.id, targetId: judgeTarget.id, cardName: '决斗' });
 
     let currentRespondent = judgeTarget;
@@ -857,7 +857,7 @@ export class GameFlowController {
       if (availableSkills.length === 0) return;
 
       // 让 AI 选择要发动的技能
-      const skillId = (driver as any).promptActiveSkill(player, availableSkills, ctx);
+      const skillId = await (driver as any).promptActiveSkill(player, availableSkills, ctx);
       if (!skillId) return;
 
       // 记录已尝试（无论是否成功）
@@ -892,7 +892,7 @@ export class GameFlowController {
 
   /** AI 回合结束前发动技能 */
   private async aiExecuteEndOfTurnSkills(player: PlayerState, driver: IPlayerDriver): Promise<void> {
-    if (!this.skillManager) return;
+    if (!this.skillManager || typeof (driver as any).promptActiveSkill !== 'function') return;
     const ctx = this.buildContext(player.id);
     const attemptedSkillIds = new Set<string>();
 
@@ -902,7 +902,7 @@ export class GameFlowController {
                   && !attemptedSkillIds.has(s.id));
       if (availableSkills.length === 0) return;
 
-      const skillId = (driver as any).promptActiveSkill(player, availableSkills, ctx);
+      const skillId = await (driver as any).promptActiveSkill(player, availableSkills, ctx);
       if (!skillId) return;
       attemptedSkillIds.add(skillId);
 
@@ -944,19 +944,31 @@ export class GameFlowController {
 
       // 通过 driver 获取出牌选择
       let choice = await driver.promptPlayCard(player, {
-        players: this.allPlayers,
-        roundCount: this.roundCount,
-        currentTurn: this.currentTurnInRound,
-        currentPlayerId: player.id,
-        gameOverWinner: this.gameOverWinner,
-        drawPileCount: this.deck.drawPileCount,
-        discardPileCount: this.deck.discardPile.length,
+        ...this.buildContext(player.id),
         nilouStance: (this.skillManager as any)?.getData?.(player.id)?.nilouStance,
         cardsPlayedThisPhase,
+        playTargets: driver.isAutomated ? undefined : this.cardEffectManager.getPlayTargetPlans(player),
+        activeSkills: this.skillManager?.getActiveSkills(player, this.buildContext(player.id))
+          .map(({ id, name, description }) => ({ id, name, description })) ?? [],
       });
 
-      if (this.gameOverWinner || this.aborted) return;
+      if (this.gameOverWinner || this.aborted || player.isDead) return;
       if (choice === -1) break; // 结束出牌
+
+      if (choice === -3) {
+        const skillId = driver.takeActiveSkillRequest?.();
+        const ctx = this.buildContext(player.id);
+        const skill = skillId && this.skillManager?.getActiveSkills(player, ctx)
+          .find(candidate => candidate.id === skillId);
+        if (skill) {
+          const success = await this.skillManager!.executeActiveSkill(player, skill.id, ctx);
+          this.eventBus.emit(GameEvent.Log, {
+            message: success ? `${player.name} 的【${skill.name}】发动成功。` : `${player.name} 取消发动【${skill.name}】。`,
+          });
+        }
+        if (this.gameOverWinner || this.aborted || player.isDead) return;
+        continue;
+      }
 
       if (choice === -2 && canUseZhanBa) {
         // 丈八蛇矛：先检查出杀次数上限（刻晴雷杀不计、迪卢克夜枭无限、诸葛连弩无限）
@@ -998,13 +1010,7 @@ export class GameFlowController {
           });
           if (driver.getNextBestCardIndex) {
             const nextIdx = driver.getNextBestCardIndex(player, {
-              players: this.allPlayers,
-              roundCount: this.roundCount,
-              currentTurn: this.currentTurnInRound,
-              currentPlayerId: player.id,
-              gameOverWinner: this.gameOverWinner,
-              drawPileCount: this.deck.drawPileCount,
-              discardPileCount: this.deck.discardPile.length,
+              ...this.buildContext(player.id),
               nilouStance: (this.skillManager as any)?.getData?.(player.id)?.nilouStance,
               cardsPlayedThisPhase,
             }, failedCardIds);
@@ -1029,6 +1035,14 @@ export class GameFlowController {
             // 如果 driver 不支持 getNextBestCardIndex，回到循环顶部继续
             continue;
           }
+        }
+
+        // 在出牌事件和转换技能前检查实体牌，禁止借转换绕过花色封印。
+        if (this.skillManager?.isSuitSealed(selected.suit)) {
+          this.eventBus.emit(GameEvent.Log, { message: `【降魔】${player.name} 不能主动使用已封印花色的 ${getCardDetail(selected)}。` });
+          failedCardIds.add(selected.id);
+          consecutiveFailures++;
+          continue;
         }
 
         const playedCard = selected;
@@ -1091,7 +1105,7 @@ export class GameFlowController {
               const sd = this.skillManager.getData(player.id);
               if (sd?._lyneyaTopCardLog) {
                 this.eventBus.emit(GameEvent.Log, { message: sd._lyneyaTopCardLog });
-                VoiceManager.getInstance().playSkillVoice('lyneya', '启喻', player.id);
+                announceSkill(this.eventBus, player, '启喻', 'lyneya');
                 delete sd._lyneyaTopCardLog;
               }
             }
@@ -1150,6 +1164,11 @@ export class GameFlowController {
   }
 
   private async resolveActivePlay(card: Card, source: PlayerState, physicalCards: Card[]): Promise<boolean> {
+    const sealedCard = physicalCards.find(physical => this.skillManager?.isSuitSealed(physical.suit));
+    if (sealedCard) {
+      this.eventBus.emit(GameEvent.Log, { message: `【降魔】${source.name} 不能主动使用已封印花色的 ${getCardDetail(sealedCard)}，合成或转换出牌取消。` });
+      return false;
+    }
     try {
       return await this.cardEffectManager.handleActivePlay(card, source);
     } catch (error) {
@@ -1216,6 +1235,8 @@ export class GameFlowController {
       gameOverWinner: this.gameOverWinner,
       drawPileCount: this.deck.drawPileCount,
       discardPileCount: this.deck.discardPile.length,
+      turnOrder: this.pveTurnOrder ?? this.allPlayers.map(player => player.id),
+      sealedSuits: ['Spade', 'Heart', 'Club', 'Diamond'].filter(suit => this.skillManager?.isSuitSealed(suit)),
     };
   }
 

@@ -158,8 +158,11 @@ export interface IPlayerDriver {
   /** 由 AI 代做决策的驱动 */
   readonly isAutomated?: boolean;
 
-  /** 出牌阶段：选择出哪张牌，返回手牌索引，-1 表示结束出牌，-2 表示发动丈八蛇矛 */
+  /** 出牌阶段：手牌索引，-1 结束出牌，-2 丈八蛇矛，-3 请求发动主动技能。 */
   promptPlayCard(state: PlayerState, context: GameContextSnapshot): Promise<number>;
+
+  /** 读取并清除本次出牌选择中的主动技能请求，由对局控制器校验后执行。 */
+  takeActiveSkillRequest?(): string | null;
 
   /** 获取手牌中排除指定牌ID后的最高优先级牌索引（用于跳过失败牌），-1 表示无其他牌可出 */
   getNextBestCardIndex?(state: PlayerState, context: GameContextSnapshot, excludeIds: Set<number>): number;
@@ -279,6 +282,14 @@ export interface ZoneSelection {
   index: number; // 手牌区为随机，装备/判定区为具体索引
 }
 
+/** 出牌确认前，由规则层提供的目标选择步骤。 */
+export interface PlayTargetPlan {
+  playable?: boolean;
+  steps: Array<{ reason: string; validTargets: number[]; optional?: boolean }>;
+  dependentTargets?: Record<number, number[]>;
+  mode?: 'chain' | 'multi' | 'borrow';
+}
+
 /** 游戏上下文快照（传给 Driver 用于决策） */
 export interface GameContextSnapshot {
   players: PlayerState[];
@@ -290,6 +301,8 @@ export interface GameContextSnapshot {
   discardPileCount: number;
   /** PVE模式自定义出牌顺序 */
   turnOrder?: number[];
+  /** 魈「降魔」当前封印的花色；仅限制主动使用，响应打出仍可进行。 */
+  sealedSuits?: string[];
   /** 无懈可击判定时的上下文：被保护者（target）、锦囊来源者（source）和锦囊牌名 */
   nullifyTargetId?: number;
   nullifySourceId?: number;
@@ -300,6 +313,10 @@ export interface GameContextSnapshot {
   nilouStance?: string;
   /** 兹白三尸：当前出牌阶段已打出牌数 */
   cardsPlayedThisPhase?: number;
+  /** 服务端按当前状态计算的可发动主动技能，随每次出牌请求更新。 */
+  activeSkills?: Array<{ id: string; name: string; description: string }>;
+  /** 以手牌 ID 为键，提供当前主动出牌的合法目标。 */
+  playTargets?: Record<number, PlayTargetPlan>;
   /** 纳西妲-比喻：选择的锦囊牌名 */
   metaphorCardName?: string;
   /** 弃牌阶段由回合控制器提供的实际手牌上限。 */

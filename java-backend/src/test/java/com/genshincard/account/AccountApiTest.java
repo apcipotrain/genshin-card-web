@@ -24,6 +24,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
         "spring.datasource.url=jdbc:h2:mem:account-tests;DB_CLOSE_DELAY=-1;LOCK_TIMEOUT=10000",
         "app.game-service-key=test-game-service-secret",
+        "app.profile-cache.enabled=false",
         "app.legacy-accounts="
 })
 class AccountApiTest {

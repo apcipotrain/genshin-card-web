@@ -69,6 +69,7 @@ export class AIDriver implements IPlayerDriver {
     // 过滤掉分值为0的牌 + 本回合已失败的牌（按ID）
     const playable = scored.filter(s => {
       if (s.score <= 0) return false;
+      if (ctx.sealedSuits?.includes(s.card.suit)) return false;
       if (excludeIds && excludeIds.has(s.card.id)) return false;
       return true;
     });

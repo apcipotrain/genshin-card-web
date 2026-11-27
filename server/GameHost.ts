@@ -13,11 +13,13 @@ import { CardEffectManager } from '../src/core/CardEffectManager.js';
 import { DamageSystem } from '../src/core/DamageSystem.js';
 import { EquipEffectManager } from '../src/core/EquipEffectManager.js';
 import { GameSession } from '../src/core/GameSession.js';
+import { DEFAULT_AI_DECISION_DELAY_MS } from '../src/core/GameTiming.js';
 import { GameFlowController } from '../src/core/GameFlowController.js';
 import { SkillManager } from '../src/core/skills/SkillManager.js';
 import { DelayedAIDriver } from '../src/ai/DelayedAIDriver.js';
 import { RemotePlayerDriver } from './RemotePlayerDriver.js';
 import { serializeForPvpViewer } from './PvpVisibility.js';
+import { arrangePvpSeats } from './PvpSeating.js';
 import { VoiceManager } from '../src/audio/VoiceManager.js';
 import { CARD_DATA } from '../src/data/CardData.js';
 import { HeroData, getHeroById } from '../src/data/heroes.js';
@@ -68,22 +70,24 @@ export class GameHost {
     aiFillCount: number,
     accountMap: Map<string, Omit<Account, 'passwordHash'>>,
     tokenToSocket: Map<string, string>, // token → socketId
+    monarchSlotIndex?: number,
   ) {
     this.roomId = roomId;
     this.io = io;
 
-    // ==================== 构建玩家列表（按槽位索引 0-7 排列） ====================
-    // players[i] 严格对应 room.slots[i]，确保座位布局与 UI 渲染一致
+    // 对局座位独立于房间槽位：先排主公与随机座次，再生成连续的 playerId。
+    // 保留原 slot.index，供选将、账号与连接映射使用；不改动房间数组。
     this.players = [];
     this.playerSlotMap = new Map();
 
-    // 先按槽位顺序收集所有8个槽位的信息
-    const allSlots = slots.slice(0, 8); // 只取前8个槽位
+    const roomSlots = slots.slice(0, 8);
+    const allSlots = monarchSlotIndex === undefined
+      ? roomSlots : arrangePvpSeats(roomSlots, monarchSlotIndex);
     // 统计已有人数
     const realSlots = allSlots.filter(s => s.token !== null);
     let playerId = 0;
 
-    // 为每个槽位（按 index 顺序）分配 playerId
+    // playerId 与对局座位数组索引一致，供回合、距离和所有客户端共同使用。
     for (const slot of allSlots) {
       const isReal = slot.token !== null;
       const account = isReal && slot.token ? accountMap.get(slot.token) || null : null;
@@ -137,7 +141,7 @@ export class GameHost {
       playerId++;
     }
 
-    console.log(`[GameHost] 房间 ${roomId}: ${realSlots.length} 真人 + ${(allSlots.length - realSlots.length)} AI = ${this.players.length} 玩家 (按槽位索引排列)`);
+    console.log(`[GameHost] 房间 ${roomId}: ${realSlots.length} 真人 + ${(allSlots.length - realSlots.length)} AI = ${this.players.length} 玩家 (主公首位，其余随机座次)`);
   }
 
   /** 初始化游戏核心组件 */
@@ -172,21 +176,21 @@ export class GameHost {
     this.deck = new DeckManager(this.eventBus);
     this.deck.init(CARD_DATA);
 
-    // 创建 drivers（AI 使用 DelayedAIDriver 匹配客户端 1.2 秒出牌设定）
+    // 联机 AI 统一使用 1.6 秒决策间隔，与客户端设置面板保持一致。
     this.drivers = new Map();
     for (const [pid, slotInfo] of this.playerSlotMap) {
       if (slotInfo.isAI) {
-        this.drivers.set(pid, new DelayedAIDriver(pid, () => 1200, this.session));
+        this.drivers.set(pid, new DelayedAIDriver(pid, () => DEFAULT_AI_DECISION_DELAY_MS, this.session));
       } else if (slotInfo.socketId) {
         const socket = this.io.sockets.sockets.get(slotInfo.socketId);
         if (socket) {
           this.drivers.set(pid, new RemotePlayerDriver(pid, socket, this.session));
         } else {
           // 断线了，用AI暂代
-          this.drivers.set(pid, new DelayedAIDriver(pid, () => 1200, this.session));
+          this.drivers.set(pid, new DelayedAIDriver(pid, () => DEFAULT_AI_DECISION_DELAY_MS, this.session));
         }
       } else {
-        this.drivers.set(pid, new DelayedAIDriver(pid, () => 1200, this.session));
+        this.drivers.set(pid, new DelayedAIDriver(pid, () => DEFAULT_AI_DECISION_DELAY_MS, this.session));
       }
     }
 
@@ -213,7 +217,7 @@ export class GameHost {
     );
     (this.flowController.skillManager as any) = this.skillManager as any;
 
-    // PVP 模式延迟：DelayedAIDriver 已为每次AI决策提供1200ms延迟（匹配客户端1.2s设定），
+    // PVP 模式延迟：DelayedAIDriver 已为每次 AI 决策提供统一的 1600ms 延迟，
     // 此处仅保留回合间延迟，aiActionDelayMs 归零避免双重叠加
     this.flowController.turnDelayMs = 2500;       // 回合间 2.5 秒
     this.flowController.aiActionDelayMs = 0;      // DelayedAIDriver 已覆盖每次决策延迟
@@ -341,7 +345,7 @@ export class GameHost {
       // 游戏进行中：标记逃跑，用AI接替
       this.escapedPlayerIds.add(playerId);
       if (this.drivers) {
-        this.drivers.set(playerId, new DelayedAIDriver(playerId, () => 1200, this.session));
+        this.drivers.set(playerId, new DelayedAIDriver(playerId, () => DEFAULT_AI_DECISION_DELAY_MS, this.session));
       }
       console.log(`[GameHost] Player ${playerId} 逃跑，AI接替`);
     }

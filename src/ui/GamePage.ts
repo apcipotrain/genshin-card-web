@@ -6,7 +6,7 @@ import { router, RouteState } from './router';
 import {
   PlayerState, GamePhase, RoleType, GameContextSnapshot,
   GameEvent, Card, IPlayerDriver, EquipmentType, GenderType,
-  ZoneSelection, SuitType, MagicTimeType, ElementType, Faction, CARD_SUITS, type CardSuit
+  ZoneSelection, SuitType, MagicTimeType, ElementType, Faction, CARD_SUITS, type CardSuit, type PlayTargetPlan
 } from '../core/types';
 import { getRoleChineseName, getWeaponRange } from '../core/Player';
 import { getCardDetail, isSlash, getCardColor, getMagicSubType, ColorType } from '../core/Card';
@@ -14,6 +14,7 @@ import { socketManager } from '../network/SocketManager';
 import { ChatPanel } from './ChatPanel';
 import { BattlePresentation, type BattleActionKind } from './BattlePresentation';
 import { GameClock } from './GameClock';
+import { DEFAULT_AI_DECISION_DELAY_MS, HUMAN_DECISION_TIMEOUT_MS, normalizeAIDecisionDelay } from '../core/GameTiming';
 import { getDistance } from '../core/DistanceCalc';
 
 import { CARD_DATA } from '../data/CardData';
@@ -82,8 +83,8 @@ const CARD_FILE_NAME_MAP: Record<string, string> = {
 };
 
 // ======================== 全局AI延迟（PVE模式，运行时可通过设置面板调整） ========================
-import { cacheGet, cacheSave, syncAllSettings } from '../data/SettingsCache';
-let globalAiDelayMs = 1600; // 默认1.6秒（推荐速度），从服务端同步后更新
+import { cacheGet, cacheSave } from '../data/SettingsCache';
+const getLocalAIDelayMs = () => normalizeAIDecisionDelay(cacheGet('aiDelay', DEFAULT_AI_DECISION_DELAY_MS));
 
 // ======================== 人类玩家 Web UI Driver（点击交互版） ========================
 export class HumanWebUIDriver {
@@ -96,6 +97,9 @@ export class HumanWebUIDriver {
   private cancelMap = new Map<string, () => void>();
   /** PVP 模式下的 socket respond 回调（与 PVE Promise 并存，点击时同时触发两者） */
   private pvpRespond: ((v: any) => void) | null = null;
+  private activeSkillRequest: string | null = null;
+  private plannedTargets: Array<{ reason: string; targetId: number | null }> = [];
+  private plannedIronChainMode: 'recast' | 'chain' | null = null;
 
   constructor(playerId: number, gamePage: GamePage, private session: GameSession = gamePage.session) {
     this.playerId = playerId;
@@ -105,11 +109,17 @@ export class HumanWebUIDriver {
       this.cancelMap.clear();
       this.currentInteraction = null;
       this.pvpRespond = null;
+      this.plannedTargets = [];
+      this.plannedIronChainMode = null;
+      this.activeSkillRequest = null;
     });
   }
 
   cancelInteraction(): void {
     this.pvpRespond = null;
+    this.plannedTargets = [];
+    this.plannedIronChainMode = null;
+    this.activeSkillRequest = null;
     for (const cancel of [...this.cancelMap.values()]) cancel();
     this.currentInteraction = null;
   }
@@ -128,6 +138,7 @@ export class HumanWebUIDriver {
       this.cancelMap.get(key)?.();
       let settled = false;
       let release: void | (() => void);
+      let timer: ReturnType<typeof setTimeout> | undefined;
       const remove = () => {
         if (this.resolveMap.get(key) !== complete) return;
         this.resolveMap.delete(key);
@@ -137,6 +148,7 @@ export class HumanWebUIDriver {
       const finish = (value: T, submit: boolean) => {
         if (settled) return;
         settled = true;
+        clearTimeout(timer);
         remove();
         release?.();
         if (submit) {
@@ -158,6 +170,16 @@ export class HumanWebUIDriver {
         this.gamePage.closeHeroInfoPopup();
         release = show(complete);
         if (settled) release?.();
+        else {
+          // PVP retains the server deadline; PVE uses the same 15-second policy.
+          this.gamePage.startPVPCountdown(HUMAN_DECISION_TIMEOUT_MS / 1000, key);
+          // The enclosing session wait owns and clears this timer on every exit.
+          timer = setTimeout(() => {
+            if (this.resolveMap.get(key) !== complete) return;
+            this.gamePage.clearExpiredInteraction();
+            complete(defaultValue);
+          }, this.gamePage.getInteractionTimeoutMs(HUMAN_DECISION_TIMEOUT_MS));
+        }
       } catch (error) {
         settled = true;
         remove();
@@ -166,6 +188,7 @@ export class HumanWebUIDriver {
       return () => {
         if (settled) return;
         settled = true;
+        clearTimeout(timer);
         remove();
         release?.();
       };
@@ -173,7 +196,10 @@ export class HumanWebUIDriver {
   }
 
   async promptPlayCard(state: PlayerState, ctx: GameContextSnapshot): Promise<number> {
+    this.plannedTargets = [];
+    this.plannedIronChainMode = null;
     return this.waitForInput('playCard', -1, () => {
+      this.gamePage.setAvailablePlaySkills(ctx.activeSkills);
       this.gamePage.clearHighlights();
       this.gamePage.highlightPlayableCards(state, ctx);
       // 兹白：显示当前第几张牌
@@ -183,6 +209,12 @@ export class HumanWebUIDriver {
     });
   }
   async promptTarget(state: PlayerState, validTargets: number[], reason: string, ctx: GameContextSnapshot): Promise<number | null> {
+    const planned = this.plannedTargets[0];
+    if (planned?.reason === reason) {
+      this.plannedTargets.shift();
+      if (planned.targetId === null || validTargets.includes(planned.targetId)) return planned.targetId;
+      this.plannedTargets = [];
+    }
     return this.waitForInput<number | null>('target', null, () => {
       this.gamePage.clearHighlights();
       this.gamePage.highlightTargets(validTargets, reason);
@@ -191,15 +223,6 @@ export class HumanWebUIDriver {
   }
   async promptResponse(state: PlayerState, cardName: string, ctx: GameContextSnapshot): Promise<Card | null> {
     return this.waitForInput<Card | null>('response', null, finish => {
-      // 超时保护
-      const timer = this.session.setTimeout(() => {
-        if (this.resolveMap.get('response') === finish) {
-          this.gamePage.clearHighlights();
-          this.gamePage.hidePrompt();
-          this.gamePage.hideResponseButtons();
-          finish(null);
-        }
-      }, this.gamePage.getInteractionTimeoutMs(30000));
       // 先清理之前可能残留的交互状态
       this.gamePage.clearHighlights();
       this.gamePage.hidePrompt();
@@ -232,7 +255,6 @@ export class HumanWebUIDriver {
         validCards = state.handCards.filter(c => c.name === cardName);
       }
       this.gamePage.clearHighlights();
-      this.gamePage.startPVPCountdown(30);
       const dyingPlayer = ctx?.players?.find(player => player.id === ctx.dyingPlayerId);
       let hint = `需响应【${cardName}】`;
       if (dyingPlayer) {
@@ -240,7 +262,6 @@ export class HumanWebUIDriver {
         hint = `打出【${cardName}】${action}`;
       }
       this.gamePage.highlightResponseCards(validCards, hint);
-      return () => clearTimeout(timer);
     });
   }
   async promptZone(state: PlayerState, targetId: number, ctx: GameContextSnapshot): Promise<ZoneSelection | null> {
@@ -268,18 +289,8 @@ export class HumanWebUIDriver {
   async promptNullification(state: PlayerState, ctx: GameContextSnapshot): Promise<boolean> {
     return this.waitForInput('nullify', false, finish => {
       if (!state.handCards.some(c => c.name === '无懈可击')) { finish(false); return; }
-      const timeoutMs = this.gamePage.getInteractionTimeoutMs(5000);
-      const timer = this.session.setTimeout(() => {
-        if (this.resolveMap.get('nullify') !== finish) return;
-        this.gamePage.clearHighlights();
-        this.gamePage.hidePrompt();
-        this.gamePage.hideNullifyPassButton();
-        this.resolveNullify(false);
-      }, timeoutMs);
       this.gamePage.showPrompt('是否打出【无懈可击】？点击亮起的手牌，或选择放弃。');
-      this.gamePage.startPVPCountdown(timeoutMs / 1000);
       this.gamePage.highlightNullifyCards(state);
-      return () => clearTimeout(timer);
     });
   }
 
@@ -378,6 +389,11 @@ export class HumanWebUIDriver {
       finish => this.gamePage.showDiscardMultiPrompt(state, count, finish, ctx.discardPrompt));
   }
   async promptIronChainMode(state: PlayerState, ctx: GameContextSnapshot): Promise<'recast' | 'chain'> {
+    if (this.plannedIronChainMode) {
+      const mode = this.plannedIronChainMode;
+      this.plannedIronChainMode = null;
+      return mode;
+    }
     return this.waitForInput<'recast' | 'chain'>('ironChainMode', 'recast',
       finish => this.gamePage.showIronChainPrompt(finish));
   }
@@ -401,6 +417,14 @@ export class HumanWebUIDriver {
     return this.waitForInput<'discard' | 'draw'>('genderWeapon', 'discard',
       finish => this.gamePage.showGenderWeaponPrompt(attackerName, finish));
   }
+  async promptMagicGuess(): Promise<boolean> {
+    return this.waitForInput('magicGuess', false,
+      finish => this.gamePage.showMagicGuessPrompt(finish));
+  }
+  async promptMetaphor(): Promise<string | null> {
+    return this.waitForInput<string | null>('metaphor', null,
+      finish => this.gamePage.showMetaphorPrompt(finish));
+  }
   /** 温迪-自由：选择新的体力上限 */
   async promptVentiFree(state: PlayerState): Promise<number> {
     return this.waitForInput('ventiFree', state.maxHp,
@@ -409,8 +433,30 @@ export class HumanWebUIDriver {
 
   // ========== 供GamePage调用的公共接口 ==========
   // Only the matching live wait may submit a result; repeated/stale actions do nothing.
-  resolvePlayCard(index: number) {
+  resolvePlayCard(index: number, targets: Array<{ reason: string; targetId: number | null }> = [], ironChainMode: 'recast' | 'chain' | null = null) {
+    if (!this.resolveMap.has('playCard')) return;
+    this.plannedTargets = targets;
+    this.plannedIronChainMode = ironChainMode;
     this.resolveMap.get('playCard')?.(index);
+  }
+  takePlayCardSubmission(cardIndex: number) {
+    if (!this.plannedTargets.length && !this.plannedIronChainMode) return cardIndex;
+    const submission = { cardIndex, targets: this.plannedTargets,
+      ironChainMode: this.plannedIronChainMode ?? undefined };
+    this.plannedTargets = [];
+    this.plannedIronChainMode = null;
+    return submission;
+  }
+  requestActiveSkill(skillId: string): boolean {
+    if (!this.session.active || !this.resolveMap.has('playCard')) return false;
+    this.activeSkillRequest = skillId;
+    this.resolvePlayCard(-3);
+    return true;
+  }
+  takeActiveSkillRequest(): string | null {
+    const skillId = this.activeSkillRequest;
+    this.activeSkillRequest = null;
+    return skillId;
   }
   resolveSelectCard(index: number) {
     this.resolveMap.get('selectCard')?.(index);
@@ -609,6 +655,8 @@ export class GamePage {
   private selectedCardIndex: number = -1;
   private selectedCardState: PlayerState | null = null;
   private selectedCardCtx: GameContextSnapshot | null = null;
+  private selectedPlayPlan: PlayTargetPlan | null = null;
+  private selectedPlayTargets: number[] = [];
 
   render(): HTMLElement {
     const container = document.createElement('div');
@@ -699,7 +747,7 @@ export class GamePage {
               <span id="voice-volume-label">70%</span>
             </div>
             <div class="settings-row">
-              <span>AI出牌时间</span>
+              <span id="settings-ai-delay-label">AI决策间隔</span>
               <select class="settings-select" id="settings-ai-delay">
                 <option value="300">0.3秒（极速）</option>
                 <option value="500">0.5秒（高速）</option>
@@ -769,7 +817,10 @@ export class GamePage {
       const volumeLabel = this.el.querySelector('#volume-label')!;
       volumeLabel.textContent = Math.round(this.bgmVolume * 100) + '%';
       const aiDelaySelect = this.el.querySelector('#settings-ai-delay')! as HTMLSelectElement;
-      aiDelaySelect.value = String(globalAiDelayMs);
+      aiDelaySelect.value = String(this.mode === 'pvp' ? DEFAULT_AI_DECISION_DELAY_MS : getLocalAIDelayMs());
+      aiDelaySelect.disabled = this.mode === 'pvp';
+      this.el.querySelector('#settings-ai-delay-label')!.textContent = this.mode === 'pvp'
+        ? '联机 AI 间隔（房间统一）' : 'AI决策间隔';
       const voiceToggle = this.el.querySelector('#settings-voice-toggle')!;
       voiceToggle.classList.toggle('on', VoiceManager.getInstance().isEnabled);
       const voiceVolumeSlider = this.el.querySelector('#settings-voice-volume')! as HTMLInputElement;
@@ -803,8 +854,8 @@ export class GamePage {
     // AI出牌时间
     const aiDelaySelect = this.el.querySelector('#settings-ai-delay')! as HTMLSelectElement;
     aiDelaySelect.addEventListener('change', () => {
-      globalAiDelayMs = parseInt(aiDelaySelect.value);
-      cacheSave('aiDelay', parseInt(aiDelaySelect.value), (d) => socketManager.emit('save_settings', d));
+      if (this.mode === 'pvp') return;
+      cacheSave('aiDelay', normalizeAIDecisionDelay(aiDelaySelect.value), (d) => socketManager.emit('save_settings', d));
     });
     // 角色语音开关
     const voiceToggle = this.el.querySelector('#settings-voice-toggle')!;
@@ -1334,29 +1385,8 @@ export class GamePage {
     // 注册技能语音动画监听（PVP 也需要）
     this.setupVoiceAnimationListener();
 
-    // 设置技能点击回调（PVP模式，与initGameCore中PVE的一致）
-    this.onSkillClick = async (skillId: string) => {
-      const me = this.players[this.humanPlayerIdx];
-      if (!me || !this.skillManager) return;
-      if (skillId === 'nilou_water_moon') { this.highlightNilouConvertCards(me, 'red'); return; }
-      if (skillId === 'nilou_water_ring') { this.highlightNilouConvertCards(me, 'black'); return; }
-      const ctx = {
-        players: this.players,
-        roundCount: 0,
-        currentTurn: 0,
-        currentPlayerId: me.id,
-        gameOverWinner: null,
-        drawPileCount: this.deck?.drawPileCount || 0,
-        discardPileCount: this.deck?.discardPile?.length || 0,
-      };
-      const success = await this.executeUISkill(me, skillId, ctx);
-      if (success) {
-        this.renderBattlefield();
-        this.renderHandCards();
-        this.renderSkills();
-        this.highlightPlayableCards(me, ctx);
-      }
-    };
+    // 技能点击提交给当前对局循环，选牌与后续询问按顺序结算。
+    this.onSkillClick = skillId => this.submitUISkill(skillId);
 
     // 渲染初始战场
     this.renderBattlefield();
@@ -1647,11 +1677,12 @@ export class GamePage {
   private static readonly PVP_COUNTDOWN_PROMPT_TYPES = new Set([
     'playCard', 'discard', 'target', 'response', 'nullify',
     'showCard', 'yesNo', 'chooseSuit', 'zone', 'ransackHand', 'discardMulti', 'selectCard',
-    'amazingGrace', 'zhanba', 'armorTrigger', 'weaponEffect', 'ironChainMode', 'genderWeapon',
+    'amazingGrace', 'zhanba', 'armorTrigger', 'weaponEffect', 'ironChainMode', 'genderWeapon', 'magicGuess',
+    'metaphor', 'ventiFree',
   ]);
 
   /** Preserve the server request deadline when a driver also asks to display its timer. */
-  public startPVPCountdown(durationSec = 15, promptType = ''): void {
+  public startPVPCountdown(durationSec = HUMAN_DECISION_TIMEOUT_MS / 1000, promptType = ''): void {
     if (this.mode === 'pvp' && this.pvpRequestId && this.countdownClock.running) return;
     this.stopPVPCountdown();
     this.countdownClock.start(Math.max(0, durationSec) * 1000);
@@ -1683,6 +1714,18 @@ export class GamePage {
   public getInteractionTimeoutMs(fallbackMs: number): number {
     return this.mode === 'pvp' && this.pvpRequestId && this.countdownClock.running
       ? this.countdownClock.remainingMs : fallbackMs;
+  }
+
+  /** End only the current timed choice while preserving shared public table cards. */
+  public clearExpiredInteraction(): void {
+    this.clearHighlights();
+    this.hidePrompt();
+    this.hideResponseButtons();
+    this.hideNullifyPassButton();
+    this.closeTableInteraction();
+    this.graceResolve = null;
+    this.isGraceHumanTurn = false;
+    this.graceOverlay?.classList.remove('is-picking');
   }
 
   public stopPVPCountdown(): void {
@@ -1729,6 +1772,11 @@ export class GamePage {
       if (!session.active || this.pvpRequestId !== requestId) return;
       this.stopPVPCountdown();
       let serverResult = result;
+      if (type === 'playCard') {
+        serverResult = result === -3
+          ? { skillId: this.humanDriver.takeActiveSkillRequest() }
+          : this.humanDriver.takePlayCardSubmission(result);
+      }
       if (type === 'response' && result && typeof result === 'object' && result.name) {
         // 发送 { id, name, suit, number } 让服务器通过 id 匹配手牌中的对应 Card
         serverResult = { id: result.id, name: result.name, suit: result.suit, number: result.number };
@@ -1753,10 +1801,19 @@ export class GamePage {
 
     // 根据类型调用 HumanWebUIDriver 的对应方法
     try {
-      if (GamePage.PVP_COUNTDOWN_PROMPT_TYPES.has(type)) this.startPVPCountdown(promptData.timeoutSec || 10, type);
+      if (GamePage.PVP_COUNTDOWN_PROMPT_TYPES.has(type)) this.startPVPCountdown(promptData.timeoutSec || HUMAN_DECISION_TIMEOUT_MS / 1000, type);
       switch (type) {
         case 'playCard':
           await this.humanDriver.promptPlayCard(data.state, data.ctx);
+          break;
+        case 'magicGuess':
+          await this.humanDriver.promptMagicGuess();
+          break;
+        case 'metaphor':
+          await this.humanDriver.promptMetaphor();
+          break;
+        case 'ventiFree':
+          await this.humanDriver.promptVentiFree(data.state);
           break;
         case 'target':
           await this.humanDriver.promptTarget(
@@ -2090,7 +2147,7 @@ export class GamePage {
       if (p.id === humanPlayerId) {
         drivers.set(p.id, this.humanDriver as any as IPlayerDriver);
       } else {
-        drivers.set(p.id, new DelayedAIDriver(p.id, () => globalAiDelayMs, this.session) as any as IPlayerDriver);
+        drivers.set(p.id, new DelayedAIDriver(p.id, getLocalAIDelayMs, this.session) as any as IPlayerDriver);
       }
     }
 
@@ -2147,77 +2204,8 @@ export class GamePage {
     // 注册技能动画监听
     this.setupVoiceAnimationListener();
 
-    // 设置技能点击回调
-    this.onSkillClick = async (skillId: string) => {
-      const me = this.players[this.humanPlayerIdx];
-      if (!me || !this.skillManager) return;
-
-      // 妮露-水月：点击后高亮红色手牌当杀使用
-      if (skillId === 'nilou_water_moon') {
-        this.highlightNilouConvertCards(me, 'red');
-        return;
-      }
-      // 妮露-水环：点击后高亮黑色手牌当闪使用
-      if (skillId === 'nilou_water_ring') {
-        this.highlightNilouConvertCards(me, 'black');
-        return;
-      }
-      // 玛薇卡-圣火：高亮普通杀让用户选择转化
-      if (skillId === 'mavuika_holyFire') {
-        this.highlightHolyFireCards(me);
-        return;
-      }
-      // 丈八蛇矛：点击后触发合成虚拟杀流程
-      if (skillId === 'equip_zhanba') {
-        this.clearHighlights();
-        this.humanDriver.resolvePlayCard(-2);
-        this.hidePrompt();
-        return;
-      }
-      // 纳西妲-比喻：弹窗选择非延时锦囊牌
-      if (skillId === 'nahida_metaphor') {
-        const magicCards = me.handCards.filter(c => c.type === 'Magic');
-        if (magicCards.length === 0) return;
-        this.showMetaphorPrompt(async (cardName) => {
-          const ctx2 = {
-            players: this.players,
-            roundCount: this.flowController?.roundCount || 0,
-            currentTurn: this.flowController?.currentTurnInRound || 0,
-            currentPlayerId: me.id,
-            gameOverWinner: null,
-            drawPileCount: this.deck?.drawPileCount || 0,
-            discardPileCount: this.deck?.discardPile?.length || 0,
-            metaphorCardName: cardName ?? undefined,
-          };
-          const success = await this.executeUISkill(me, 'nahida_metaphor', ctx2);
-          if (success) {
-            this.renderBattlefield();
-            this.renderHandCards();
-            this.renderSkills();
-            this.highlightPlayableCards(me, ctx2);
-          }
-        });
-        return;
-      }
-
-      const ctx = {
-        players: this.players,
-        roundCount: this.flowController?.roundCount || 0,
-        currentTurn: this.flowController?.currentTurnInRound || 0,
-        currentPlayerId: me.id,
-        gameOverWinner: null,
-        drawPileCount: this.deck?.drawPileCount || 0,
-        discardPileCount: this.deck?.discardPile?.length || 0,
-      };
-      const success = await this.executeUISkill(me, skillId, ctx);
-      if (success) {
-        this.renderBattlefield();
-        this.renderHandCards();
-        this.renderSkills();
-        // 重新高亮手牌，恢复出牌能力（修复点击技能后无法出牌的bug）
-        this.highlightPlayableCards(me, ctx);
-      }
-    };
+    // 技能点击提交给当前对局循环，选牌与后续询问按顺序结算。
+    this.onSkillClick = skillId => this.submitUISkill(skillId);
 
     // 事件监听（UI 层，PVE/PVP 共用）
     this.registerUIEventListeners();
@@ -2710,7 +2698,7 @@ export class GamePage {
   /** 选择目标时，从手牌区连向座位。 */
   showTargetBeam(targetPlayerId: number): void {
     const target = this.getSeatElement(targetPlayerId);
-    if (target) this.mountTargetBeam(this.handCardsEl, target, 'target-beam', 3000);
+    if (target) this.mountTargetBeam(this.handCardsEl, target, 'target-beam', 1200);
   }
 
   /** 出牌时，从出牌者连向目标。 */
@@ -2826,12 +2814,8 @@ export class GamePage {
     this.playEndBtnEl.onclick = (e) => {
       e.stopPropagation();
       if (this.selectedCardIndex >= 0) {
-        const selected = this.handCardsEl.querySelector<HTMLElement>(`.game-card[data-card-index="${this.selectedCardIndex}"]`);
-        selected?.classList.remove('selected');
-        selected?.classList.add('playable');
-        this.selectedCardIndex = -1;
-        this.hidePlayConfirmButton();
-        this.playEndBtnEl.textContent = '结束出牌';
+        this.highlightPlayableCards(state, ctx);
+        this.showPrompt('出牌阶段 - 选择手牌，再选择目标并确认');
         return;
       }
       this.clearHighlights();
@@ -2842,14 +2826,11 @@ export class GamePage {
   }
 
   /** 切换卡片选中/取消选中 */
-  private toggleCardSelection(cardIdx: number, cardEl: HTMLElement, _state: PlayerState, _ctx: GameContextSnapshot): void {
+  private toggleCardSelection(cardIdx: number, cardEl: HTMLElement, state: PlayerState, ctx: GameContextSnapshot): void {
     if (this.selectedCardIndex === cardIdx) {
       // 取消选中：恢复 playable 状态
-      cardEl.classList.remove('selected');
-      cardEl.classList.add('playable');
-      this.selectedCardIndex = -1;
-      this.hidePlayConfirmButton();
-      this.playEndBtnEl.textContent = '结束出牌';
+      this.highlightPlayableCards(state, ctx);
+      this.showPrompt('出牌阶段 - 选择手牌，再选择目标并确认');
       return;
     }
 
@@ -2866,8 +2847,63 @@ export class GamePage {
     cardEl.classList.remove('playable');
     cardEl.classList.add('selected');
     this.selectedCardIndex = cardIdx;
+    this.selectedPlayPlan = ctx.playTargets?.[state.handCards[cardIdx].id] ?? null;
+    this.selectedPlayTargets = [];
     this.playEndBtnEl.textContent = '取消选择';
     this.showPlayConfirmButton();
+    this.highlightPlayTargets();
+  }
+
+  private selectPlayTarget(playerId: number): void {
+    const plan = this.selectedPlayPlan;
+    if (!plan) return;
+    const selectedIndex = this.selectedPlayTargets.indexOf(playerId);
+    if (selectedIndex >= 0) {
+      this.selectedPlayTargets.splice(selectedIndex);
+    } else {
+      if (plan.steps.length === 1) this.selectedPlayTargets = [];
+      if (this.selectedPlayTargets.length < plan.steps.length) this.selectedPlayTargets.push(playerId);
+    }
+    this.highlightPlayTargets();
+  }
+
+  private highlightPlayTargets(): void {
+    this.clearTargetBeams();
+    const plan = this.selectedPlayPlan;
+    const seats = this.el.querySelectorAll<HTMLElement>('.seat-card');
+    for (const seat of seats) {
+      seat.classList.remove('targetable', 'play-target-selected', 'dimmed');
+      delete seat.dataset.playTarget;
+    }
+    const confirm = this.actionBarEl.querySelector<HTMLButtonElement>('#play-confirm-btn');
+    if (!confirm) return;
+    if (!plan) {
+      const card = this.selectedCardState?.handCards[this.selectedCardIndex];
+      this.showPrompt(card ? '已选【' + card.name + '】 · 点击确认出牌' : '选择手牌出牌');
+      return;
+    }
+    const selected = this.selectedPlayTargets;
+    const step = plan.steps[Math.min(selected.length, plan.steps.length - 1)];
+    const candidates = plan.mode === 'borrow' && selected.length
+      ? plan.dependentTargets?.[selected[0]] ?? [] : step?.validTargets ?? [];
+    for (const seat of seats) {
+      const id = Number(seat.dataset.playerId);
+      const chosen = selected.includes(id);
+      const selectable = candidates.includes(id) && (selected.length < plan.steps.length || plan.steps.length === 1);
+      seat.classList.toggle('play-target-selected', chosen);
+      seat.classList.toggle('targetable', selectable && !chosen);
+      seat.classList.toggle('dimmed', !chosen && !selectable);
+      if (chosen || selectable) seat.dataset.playTarget = String(id);
+    }
+    for (const id of selected) this.showTargetBeam(id);
+    const required = plan.steps.filter(step => !step.optional).length;
+    const recast = plan.mode === 'chain' && selected.length === 0;
+    confirm.disabled = !recast && selected.length < required;
+    confirm.textContent = recast ? '重铸' : '✦ 确认出牌';
+    const names = selected.map(id => this.players.find(player => player.id === id)?.name ?? String(id));
+    const next = !confirm.disabled ? '点击确认出牌' : step?.reason ?? '选择目标';
+    this.showPrompt(names.length ? `已选 ${names.join(' → ')} · ${next}`
+      : recast ? '选择两名角色后确认连环，或直接重铸' : `选择目标 · ${next}`);
   }
 
   /** 显示"确认出牌"按钮 */
@@ -2879,11 +2915,17 @@ export class GamePage {
     btn.textContent = '✦ 确认出牌';
     btn.addEventListener('click', (e) => {
       e.stopPropagation();
-      if (this.selectedCardIndex < 0) return;
+      if (this.selectedCardIndex < 0 || btn.disabled) return;
       const cardIdx = this.selectedCardIndex;
+      const plan = this.selectedPlayPlan;
+      const selected = [...this.selectedPlayTargets];
+      const recast = plan?.mode === 'chain' && selected.length === 0;
+      const targets = recast ? [] : plan?.steps.map((step, index) => ({
+        reason: step.reason, targetId: selected[index] ?? null,
+      })) ?? [];
       this.clearHighlights();
       this.actionBarEl.style.display = 'none';
-      this.humanDriver?.resolvePlayCard(cardIdx);
+      this.humanDriver?.resolvePlayCard(cardIdx, targets, plan?.mode === 'chain' ? recast ? 'recast' : 'chain' : null);
       this.hidePrompt();
     });
     this.actionBarEl.prepend(btn);
@@ -2891,15 +2933,17 @@ export class GamePage {
 
   /** 隐藏"确认出牌"按钮 */
   private hidePlayConfirmButton(): void {
-    const existing = this.actionBarEl.querySelector('#play-confirm-btn');
-    if (existing) existing.remove();
+    this.actionBarEl.querySelectorAll('#play-confirm-btn, #target-confirm-btn').forEach(button => button.remove());
   }
 
   private canPlayCard(card: Card, state: PlayerState, ctx: GameContextSnapshot): boolean {
     // 魈-降魔：封印花色不可打出（PVE查skillManager，PVP查_sealedSuits）
     if (this.skillManager?.isSuitSealed?.(card.suit)) return false;
+    if (ctx.sealedSuits?.includes(card.suit)) return false;
     const pSealed = (state as any)._sealedSuits as Record<string, boolean> | undefined;
     if (pSealed && pSealed[card.suit]) return false;
+    const plan = ctx.playTargets?.[card.id];
+    if (plan?.playable !== undefined) return plan.playable;
     if (card.type === 'Equipment') return true;
     if (card.name === '桃') return state.hp < state.maxHp;
     if (card.name === '无中生有') return true;
@@ -2933,6 +2977,8 @@ export class GamePage {
 
   /** 妮露-水月/水环：点击技能后高亮对应颜色的手牌（当杀/闪使用） */
   private highlightNilouConvertCards(state: PlayerState, color: 'red' | 'black'): void {
+    const responding = this.humanDriver.getResolveKey('response');
+    const ctx = this.selectedCardCtx;
     this.clearHighlights();
     const cards = this.handCardsEl.querySelectorAll('.game-card');
     let hasPlayable = false;
@@ -2947,18 +2993,18 @@ export class GamePage {
         hasPlayable = true;
         (el as HTMLElement).onclick = (e) => {
           e.stopPropagation();
-          this.clearHighlights();
-          // 判断当前处于出牌阶段还是响应阶段
-          const responseBarActive = this.el.querySelector('#response-btn-bar') as HTMLElement | null;
-          if (responseBarActive && responseBarActive.style.display !== 'none') {
+          if (responding) {
+            this.clearHighlights();
             // 响应阶段：resolve response
             this.humanDriver.resolveResponse(state.handCards[i]);
             this.hideResponseButtons();
             this.cancelGlobalHandler();
           } else {
-            // 出牌阶段：resolve playCard
-            this.actionBarEl.style.display = 'none';
-            this.humanDriver.resolvePlayCard(i);
+            if (!ctx) return;
+            this.highlightPlayableCards(state, ctx);
+            const selected = this.handCardsEl.querySelector<HTMLElement>('.game-card[data-card-index="' + i + '"]:not([data-card-source="partner"])');
+            if (selected) this.toggleCardSelection(i, selected, state, ctx);
+            return;
           }
           this.hidePrompt();
         };
@@ -3001,33 +3047,54 @@ export class GamePage {
     });
   }
 
-  /** 高亮可选目标 */
+  /** 选择目标后再确认，选中的角色可继续更换。 */
   highlightTargets(validTargets: number[], reason: string): void {
     this.clearHighlights();
-    this.clearTargetBeams();
-    const allSeats = this.el.querySelectorAll('.seat-card');
-    allSeats.forEach(el => {
-      const pid = parseInt((el as HTMLElement).dataset.playerId || '-1');
-      if (validTargets.includes(pid)) {
-        el.classList.add('targetable');
-        (el as HTMLElement).onclick = (e) => {
-          e.stopPropagation();
-          this.clearHighlights();
-          this.clearTargetBeams();
-          this.humanDriver.resolveTarget(pid);
-          this.hidePrompt();
-        };
-      } else if (pid >= 0) {
-        el.classList.add('dimmed');
+    let selectedId: number | null = null;
+    const confirm = document.createElement('button');
+    confirm.className = 'btn-play-confirm';
+    confirm.id = 'target-confirm-btn';
+    confirm.textContent = '确认目标';
+    confirm.disabled = true;
+    this.actionBarEl.prepend(confirm);
+    this.actionBarEl.style.display = 'flex';
+    this.playEndBtnEl.style.display = 'inline-block';
+    this.playEndBtnEl.textContent = '取消';
+    this.playEndBtnEl.onclick = event => {
+      event.stopPropagation();
+      this.clearHighlights();
+      this.humanDriver.resolveTarget(null);
+      this.hidePrompt();
+    };
+    confirm.onclick = event => {
+      event.stopPropagation();
+      if (selectedId === null || !validTargets.includes(selectedId)) return;
+      const targetId = selectedId;
+      this.clearHighlights();
+      this.humanDriver.resolveTarget(targetId);
+      this.hidePrompt();
+    };
+    const seats = this.el.querySelectorAll<HTMLElement>('.seat-card');
+    for (const seat of seats) {
+      const playerId = Number(seat.dataset.playerId);
+      if (!validTargets.includes(playerId)) {
+        seat.classList.add('dimmed');
+        continue;
       }
-    });
-
-    // 为每个可选目标发出金光
-    for (const pid of validTargets) {
-      this.showTargetBeam(pid);
+      seat.classList.add('targetable');
+      seat.onclick = event => {
+        event.stopPropagation();
+        selectedId = selectedId === playerId ? null : playerId;
+        for (const candidate of seats) {
+          candidate.classList.toggle('play-target-selected', Number(candidate.dataset.playerId) === selectedId);
+        }
+        this.clearTargetBeams();
+        confirm.disabled = selectedId === null;
+        if (selectedId !== null) this.showTargetBeam(selectedId);
+        const target = this.players.find(player => player.id === selectedId);
+        this.showPrompt(target ? '已选 ' + target.name + ' · 点击确认目标' : '选择目标 - ' + reason);
+      };
     }
-
-    // 点击其他区域不做任何事（只有点击有效目标才选择）
   }
 
   /** 高亮可响应的牌（含契约对象的牌）—— 统一使用与主动出牌一致的选牌+确认机制 */
@@ -3413,6 +3480,12 @@ export class GamePage {
 
   clearHighlights(): void {
     this.clearTargetBeams();
+    this.selectedPlayPlan = null;
+    this.selectedPlayTargets = [];
+    this.el.querySelectorAll<HTMLElement>('[data-play-target], .play-target-selected').forEach(seat => {
+      delete seat.dataset.playTarget;
+      seat.classList.remove('play-target-selected');
+    });
     this.el.querySelectorAll('.playable, .dimmed, .targetable, .zone-highlight, .zone-selector').forEach(el => {
       el.classList.remove('playable', 'dimmed', 'targetable', 'zone-highlight');
       (el as HTMLElement).onclick = null;
@@ -3447,21 +3520,25 @@ export class GamePage {
     this.promptBarEl.style.display = 'none';
   }
 
-  showYesNoPrompt(title: string, resolve: (v: boolean) => void): void {
+  showYesNoPrompt(title: string, resolve: (v: boolean) => void, labels = ['确定', '取消']): void {
     const overlay = document.createElement('div');
     overlay.className = 'game-modal-overlay';
     overlay.innerHTML = `
       <div class="game-modal">
         <h3>${title}</h3>
         <div style="display:flex;gap:12px;justify-content:center;margin-top:16px;">
-          <button class="btn btn-gold btn-sm" id="yn-yes">确定</button>
-          <button class="btn btn-ghost btn-sm" id="yn-no">取消</button>
+          <button class="btn btn-gold btn-sm" id="yn-yes">${escapeSeatText(labels[0])}</button>
+          <button class="btn btn-ghost btn-sm" id="yn-no">${escapeSeatText(labels[1])}</button>
         </div>
       </div>
     `;
     overlay.querySelector('#yn-yes')!.addEventListener('click', () => { if (!this.closeTableInteraction(overlay)) return; resolve(true); });
     overlay.querySelector('#yn-no')!.addEventListener('click', () => { if (!this.closeTableInteraction(overlay)) return; resolve(false); });
     this.mountTableInteraction(overlay);
+  }
+
+  showMagicGuessPrompt(resolve: (value: boolean) => void): void {
+    this.showYesNoPrompt('【魔术】猜测桌面暗置牌的类别', resolve, ['基本牌', '非基本牌']);
   }
 
   showSuitPrompt(cardNumber: number, totalCards: number, resolve: (suit: CardSuit) => void): () => void {
@@ -3491,7 +3568,7 @@ export class GamePage {
     const nonDelayedMagicCards = [
       '南蛮入侵', '万箭齐发', '桃园结义', '五谷丰登',
       '无中生有', '过河拆桥', '顺手牵羊', '决斗',
-      '火攻', '借刀杀人', '铁索连环', '无懈可击'
+      '火攻', '借刀杀人', '铁索连环'
     ];
     const overlay = document.createElement('div');
     overlay.className = 'game-modal-overlay';
@@ -3508,7 +3585,7 @@ export class GamePage {
           `).join('')}
         </div>
         <div style="text-align:center;margin-top:12px;">
-          <button class="btn btn-ghost btn-sm" id="metaphor-cancel">取消（视为已发动）</button>
+          <button class="btn btn-ghost btn-sm" id="metaphor-cancel">取消</button>
         </div>
       </div>
     `;
@@ -3651,7 +3728,7 @@ export class GamePage {
 
       const confirm = overlay.querySelector<HTMLButtonElement>('#zhanba-confirm')!;
       confirm.disabled = selected.size !== 2;
-      confirm.textContent = `确认合成（${selected.size}/2）`;
+      confirm.textContent = `选择目标（${selected.size}/2）`;
       overlay.querySelector('.zhanba-card-list')!.innerHTML = cardHtml;
       overlay.querySelectorAll('.zhanba-card-btn').forEach(btn => {
         btn.addEventListener('click', (e) => {
@@ -3673,7 +3750,7 @@ export class GamePage {
         <p style="font-size:12px;color:#aaa;">同色合成为对应花色【杀】，异色合成为无色【杀】</p>
         <div class="target-list zhanba-card-list" style="pointer-events:auto;"></div>
         <div style="text-align:center;margin-top:12px;display:flex;gap:8px;justify-content:center;">
-          <button class="btn btn-primary btn-sm" id="zhanba-confirm" style="pointer-events:auto;" disabled>确认合成 (需选2张)</button>
+          <button class="btn btn-primary btn-sm" id="zhanba-confirm" style="pointer-events:auto;" disabled>选择目标 (需选2张)</button>
           <button class="btn btn-ghost btn-sm" id="zhanba-cancel" style="pointer-events:auto;">取消</button>
         </div>
       </div>
@@ -4191,7 +4268,13 @@ export class GamePage {
         }
         // zone-highlight状态下的点击由highlightZones中的zone-selector处理
         if (el.classList.contains('zone-highlight')) return;
+        if ((el as HTMLElement).dataset.playTarget !== undefined) {
+          e.stopPropagation();
+          this.selectPlayTarget(pid);
+          return;
+        }
         if (el.classList.contains('targetable') && pid >= 0) {
+          if ((el as HTMLElement).onclick) return;
           e.stopPropagation();
           this.clearHighlights();
           this.humanDriver.resolveTarget(pid);
@@ -4718,19 +4801,12 @@ export class GamePage {
 
     // 底部右侧技能区：显示所有技能（主动可点击，被动/触发/限定显示标签）
     if (this.skillAreaEl) {
+      for (const skill of this.availablePlaySkills) {
+        if (!skillInfos.some((candidate: { id: string }) => candidate.id === skill.id)) {
+          skillInfos.push({ ...skill, type: 'active', usable: () => true });
+        }
+      }
       if (skillInfos.length > 0) {
-        this.skillAreaEl.innerHTML = skillInfos.map((si: { id: string; name: string; description: string; type: string; usable: (p: any, c: any) => boolean }) => {
-          const isActive = si.type === 'active';
-          const canUse = !this.isGameOver && isActive && si.usable(me, ctx);
-          const typeLabel = si.type === 'passive' ? '被动' :
-            si.type === 'limited' ? '限定' :
-            si.type === 'trigger' ? '触发' : '';
-          return `<div class="skill-btn ${isActive ? (canUse ? 'active' : 'dim') : 'dim'}"
-            data-skill-id="${si.id}" title="${si.description}">
-            <span>${si.name}</span>
-            ${typeLabel ? `<span class="skill-passive-tag">${typeLabel}</span>` : ''}
-          </div>`;
-        }).join('');
         // 丈八蛇矛：装备技能入口（移至技能区）
         const zhanbaWeapon = me.equipZone[EquipmentType.Weapon];
         if (zhanbaWeapon?.name === '丈八蛇矛' && me.handCards.length >= 2) {
@@ -4741,7 +4817,8 @@ export class GamePage {
         }
         this.skillAreaEl.innerHTML = skillInfos.map((si: { id: string; name: string; description: string; type: string; usable: (p: any, c: any) => boolean }) => {
           const isActive = si.type === 'active';
-          const canUse = !this.isGameOver && isActive && si.usable(me, ctx);
+          const canUse = !this.isGameOver && isActive && this.humanDriver?.getResolveKey('playCard')
+            && (si.id === 'equip_zhanba' || this.availablePlaySkills.some(skill => skill.id === si.id));
           const typeLabel = si.type === 'passive' ? '被动' :
             si.type === 'limited' ? '限定' :
             si.type === 'trigger' ? '触发' : '';
@@ -4768,17 +4845,34 @@ export class GamePage {
 
   }
 
-  /** 技能点击回调 */
-  /** Only an active match may refresh the shared page after an asynchronous skill. */
-  private async executeUISkill(player: PlayerState, skillId: string, ctx: GameContextSnapshot): Promise<boolean> {
-    const session = this.session;
-    if (!session.active || this.isGameOver || !this.skillManager) return false;
-    try {
-      const success = await this.skillManager.executeActiveSkill(player, skillId, ctx);
-      return session.active && !this.isGameOver && success;
-    } catch (error) {
-      if (!(error instanceof GameSessionCancelled || error instanceof GameResolutionEnded)) console.error('[Skill]', error);
-      return false;
+  private availablePlaySkills: NonNullable<GameContextSnapshot['activeSkills']> = [];
+
+  public setAvailablePlaySkills(skills: GameContextSnapshot['activeSkills']): void {
+    this.availablePlaySkills = skills ?? [];
+    this.renderSkills();
+  }
+
+  /** 主动技能只能接替本人正在等待的出牌选择。 */
+  private submitUISkill(skillId: string): void {
+    const me = this.getHumanPlayer();
+    if (!this.session.active || this.isGameOver || !me || me.isDead
+        || this.currentTurnPlayerId !== me.id || !this.humanDriver?.getResolveKey('playCard')) return;
+    if (skillId === 'nilou_water_moon' || skillId === 'nilou_water_ring') {
+      this.highlightNilouConvertCards(me, skillId === 'nilou_water_moon' ? 'red' : 'black');
+      return;
+    }
+    if (skillId === 'equip_zhanba') {
+      this.clearHighlights();
+      this.humanDriver.resolvePlayCard(-2);
+      this.hidePrompt();
+      this.renderSkills();
+      return;
+    }
+    if (!this.availablePlaySkills.some(skill => skill.id === skillId)) return;
+    if (this.humanDriver.requestActiveSkill(skillId)) {
+      this.clearHighlights();
+      this.hidePrompt();
+      this.renderSkills();
     }
   }
 

@@ -1,10 +1,11 @@
+import { announceSkill, logCardConversion } from './BattleLog';
 // ============================================================
 // CardEffectManager.ts — 卡牌效果处理器（主动出牌入口）
 // ============================================================
 
 import {
   PlayerState, Card, CardType, EquipmentType, ElementType, SuitType,
-  IPlayerDriver, GameContextSnapshot
+  IPlayerDriver, GameContextSnapshot, PlayTargetPlan
 } from './types';
 import { GameEvent } from './types';
 import { isSlash, getCardDetail, getMagicSubType, MagicTimeType, cloneCard, createVirtualCard } from './Card';
@@ -32,6 +33,7 @@ export class CardEffectManager {
     onMagicUsed: (player: PlayerState, card: Card) => Promise<boolean>;
     onMagicTargeted: (player: PlayerState, card: Card) => Promise<{ intercepted: boolean; data?: any }>;
     onBeforeSlashTarget: (target: PlayerState, source: PlayerState) => { intercepted: boolean; data?: any };
+    canBeSlashTarget?: (target: PlayerState, source: PlayerState) => boolean;
     canDelayKitAffect: (player: PlayerState, kitName: string) => boolean;
     isSuitSealed: (suit: string) => boolean;
     onDealingDamage: (source: PlayerState, target: PlayerState, damage: number, sourceCard?: Card | null) => Promise<{ intercepted: boolean; data?: any }>;
@@ -94,6 +96,124 @@ export class CardEffectManager {
 
   // ======================== 总入口 ========================
 
+  getPlayTargetPlans(source: PlayerState): Record<number, PlayTargetPlan> {
+    const plans: Record<number, PlayTargetPlan> = {};
+    for (const card of source.handCards) {
+      const plan = this.getPlayTargetPlan(card, source);
+      if (plan) {
+        const convertsToSlash = this.skillManager?.getNilouStanceConvert?.(source, card) === '杀';
+        const usesSlash = convertsToSlash || (isSlash(card) && !this.skillManager?.getClorindeDuelConvert?.(source, card));
+        const unrestricted = source.heroId === 'keqing' && card.element === ElementType.Electro
+          || this.skillManager?.isDilucOwlActive(source) || this.equipManager.canSlashUnrestricted(source);
+        const limit = (this.skillManager as any)?.getData?.(source.id)?.chascaBeyondActive ? 3 : 1;
+        plan.playable = !this.skillManager?.isSuitSealed(card.suit)
+          && (!usesSlash || unrestricted || source.slashUsedCount < limit)
+          && (plan.mode === 'chain' || plan.steps[0]?.validTargets.length > 0);
+        plans[card.id] = plan;
+      }
+    }
+    return plans;
+  }
+
+  /** 只查询目标，不触发出牌、技能、日志或手牌变更。 */
+  getPlayTargetPlan(card: Card, source: PlayerState, cardInHand = true): PlayTargetPlan | null {
+    if (card.type === CardType.Equipment) return null;
+    const playingSource = cardInHand
+      ? { ...source, handCards: source.handCards.filter(handCard => handCard !== card) } : source;
+    const asSlash = this.skillManager?.getNilouStanceConvert?.(source, card) === '杀';
+    const asDuel = !asSlash && this.skillManager?.getClorindeDuelConvert?.(source, card);
+    const cardName = asDuel ? '决斗' : card.name;
+    if (asSlash || (!asDuel && isSlash(card))) {
+      let targets = this.getSlashTargets(playingSource).filter(target =>
+        this.skillManager?.canBeSlashTarget?.(target, playingSource) ?? true);
+      const cavalry = this.skillManager?.isKaeyaCavalryActive(playingSource) ?? false;
+      const fangTian = !cavalry && source.equipZone[EquipmentType.Weapon]?.name === '方天画戟'
+        && playingSource.handCards.length === 0;
+      if (cavalry) {
+        targets = targets.filter(target => getDistance(playingSource, target, this.allPlayers) <= getWeaponRange(playingSource));
+      }
+      if (cavalry || (fangTian && !this.drivers.get(source.id)?.isAutomated)) {
+        const maximum = cavalry ? 4 : 3;
+        const title = cavalry ? '骑队' : '方天画戟';
+        const targetIds = targets.map(target => target.id);
+        return {
+          mode: 'multi',
+          steps: Array.from({ length: Math.max(1, Math.min(maximum, targets.length)) }, (_, index) => ({
+            reason: index === 0 ? `${title}-选择【杀】的主目标` : `${title}-选择额外目标${index}/${maximum - 1}（可取消）`,
+            validTargets: targetIds,
+            optional: index > 0,
+          })),
+        };
+      }
+      if (fangTian) return null;
+      return { steps: [{ reason: card.name, validTargets: targets.map(target => target.id) }] };
+    }
+    if (cardName === '借刀杀人') {
+      const holders = this.getBorrowWeaponTargets(source);
+      return {
+        mode: 'borrow',
+        steps: [
+          { reason: '借刀杀人-选择武器持有者', validTargets: holders.map(target => target.id) },
+          { reason: '借刀杀人-选择出杀目标', validTargets: [] },
+        ],
+        dependentTargets: Object.fromEntries(holders.map(holder =>
+          [holder.id, this.getBorrowVictims(holder).map(target => target.id)])),
+      };
+    }
+    if (cardName === '铁索连环') {
+      const validTargets = getAlivePlayers(this.allPlayers).map(target => target.id);
+      return { mode: 'chain', steps: [
+        { reason: '铁索连环-选择第一个目标', validTargets },
+        { reason: '铁索连环-选择第二个目标', validTargets },
+      ] };
+    }
+    if (['决斗', '火攻', '过河拆桥', '顺手牵羊', '乐不思蜀', '兵粮寸断'].includes(cardName)) {
+      return { steps: [{ reason: cardName, validTargets: this.getCardTargets(cardName, source).map(target => target.id) }] };
+    }
+    return null;
+  }
+
+  private getSlashTargets(source: PlayerState): PlayerState[] {
+    const driver = this.drivers.get(source.id);
+    const avoidAllies = driver?.isAutomated === true && source.faction !== undefined;
+    const letterId = (this.skillManager as any)?.getVarkaLetterTarget?.(source.id);
+    return this.allPlayers.filter(target => !target.isDead && target.id !== source.id
+      && (!avoidAllies || target.faction !== source.faction)
+      && (getWeaponRange(source) >= getDistance(source, target, this.allPlayers) || target.id === letterId));
+  }
+
+  private getCardTargets(cardName: string, source: PlayerState): PlayerState[] {
+    const others = this.allPlayers.filter(target => !target.isDead && target.id !== source.id);
+    switch (cardName) {
+      case '过河拆桥':
+      case '顺手牵羊':
+        return others.filter(target =>
+          (cardName !== '顺手牵羊' || getDistance(source, target, this.allPlayers) <= 1)
+          && (target.handCards.length > 0 || Object.values(target.equipZone).some(Boolean) || target.judgeZone.length > 0));
+      case '乐不思蜀':
+      case '兵粮寸断':
+        return others.filter(target => getDistance(source, target, this.allPlayers) <= (cardName === '兵粮寸断' ? 1 : 99)
+          && !target.judgeZone.some(card => card.name === cardName));
+      case '火攻': {
+        const driver = this.drivers.get(source.id);
+        return others.filter(target => target.handCards.length > 0
+          && (driver?.isAutomated !== true || (driver as any).isEnemy?.(source, target) === true));
+      }
+      default:
+        return others;
+    }
+  }
+
+  private getBorrowWeaponTargets(source: PlayerState): PlayerState[] {
+    return this.allPlayers.filter(target => !target.isDead && target.id !== source.id
+      && target.equipZone[EquipmentType.Weapon] !== null && this.getBorrowVictims(target).length > 0);
+  }
+
+  private getBorrowVictims(holder: PlayerState): PlayerState[] {
+    return this.allPlayers.filter(target => !target.isDead && target.id !== holder.id
+      && getWeaponRange(holder) >= getDistance(holder, target, this.allPlayers));
+  }
+
   async handleActivePlay(card: Card, source: PlayerState): Promise<boolean> {
     card.cardSource = source;
     // 出牌语音（根据牌名和角色性别播放）
@@ -146,13 +266,11 @@ export class CardEffectManager {
 
     // 妮露-水月：红色手牌当杀
     if (this.skillManager?.getNilouStanceConvert?.(source, card) === '杀') {
-      VoiceManager.getInstance().playSkillVoice('nilou', '水月', source.id);
       return this.executeSlashLogic(card, source);
     }
 
     // 克洛琳德-决斗：高点数手牌当决斗打出
     if (this.skillManager?.getClorindeDuelConvert?.(source, card)) {
-      VoiceManager.getInstance().playSkillVoice('clorinde', '决斗', source.id);
       return await this.executeDuel(card, source);
     }
 
@@ -249,21 +367,7 @@ export class CardEffectManager {
     }
 
     const driver = this.drivers.get(source.id)!;
-    const avoidAllies = driver.isAutomated === true && source.faction !== undefined;
-    const canTarget = (target: PlayerState) =>
-      !target.isDead && target !== source && (!avoidAllies || target.faction !== source.faction);
-    const validTargets = this.allPlayers.filter(target =>
-      canTarget(target) && getWeaponRange(source) >= getDistance(source, target, this.allPlayers)
-    );
-
-    // 法尔伽-写信：写信目标无视距离加入可选目标
-    const varkaLetterId = (this.skillManager as any)?.getVarkaLetterTarget?.(source.id);
-    if (varkaLetterId !== null && varkaLetterId !== undefined) {
-      const letterTarget = this.allPlayers.find(p => p.id === varkaLetterId && canTarget(p));
-      if (letterTarget && !validTargets.includes(letterTarget)) {
-        validTargets.push(letterTarget);
-      }
-    }
+    const validTargets = this.getSlashTargets(source);
 
     // 技能钩子：排除不能成为杀的目标（雷电将军-永恒）
     if (this.skillManager) {
@@ -316,14 +420,27 @@ export class CardEffectManager {
       this.eventBus.emit(GameEvent.Log, {
         message: `【骑队】${source.name} 对 ${selectedTargets.map(t => t.name).join('、')} 使用【杀】！伤害=${cavalryDamage}点。`
       });
-      VoiceManager.getInstance().playSkillVoice('kaeya', '骑队', source.id);
+      announceSkill(this.eventBus, source, '骑队', 'kaeya');
       if (!(card as any)._varkaNorthwind) source.slashUsedCount++;
       await this.processSlashTargets(card, source, selectedTargets, cavalryDamage);
       return true;
     }
 
     if (isFangTian) {
-      selectedTargets = validTargets.slice(0, Math.min(3, validTargets.length));
+      if (driver.isAutomated) {
+        selectedTargets = validTargets.slice(0, Math.min(3, validTargets.length));
+      } else {
+        const remaining = [...validTargets];
+        for (let index = 0; index < 3 && remaining.length > 0; index++) {
+          const reason = index === 0 ? '方天画戟-选择【杀】的主目标' : `方天画戟-选择额外目标${index}/2（可取消）`;
+          const targetId = await driver.promptTarget(source, remaining.map(target => target.id), reason, this.buildContext(source.id));
+          if (targetId === null) break;
+          const target = remaining.find(candidate => candidate.id === targetId);
+          if (!target) break;
+          selectedTargets.push(target);
+          remaining.splice(remaining.indexOf(target), 1);
+        }
+      }
       this.eventBus.emit(GameEvent.WeaponEffect, { name: '方天画戟', playerId: source.id });
     } else {
       const targetId = await driver.promptTarget(source, validTargets.map(t => t.id), card.name, this.buildContext(source.id));
@@ -344,6 +461,13 @@ export class CardEffectManager {
   }
 
   private async processSlashTargets(card: Card, source: PlayerState, targets: PlayerState[], overrideDamage?: number): Promise<void> {
+    if (this.skillManager?.getNilouStanceConvert?.(source, card) === '杀') {
+      logCardConversion(this.eventBus, source, '水月', [card], '杀');
+      announceSkill(this.eventBus, source, '水月');
+    }
+    if (this.skillManager?.shouldConvertDilucFireSlash(source)) {
+      logCardConversion(this.eventBus, source, '夜枭', [card], '火杀');
+    }
     const baseDamage = overrideDamage !== undefined ? overrideDamage : (1 + source.nextSlashDamageBonus);
     source.nextSlashDamageBonus = 0;
 
@@ -375,7 +499,7 @@ export class CardEffectManager {
     if (source.heroId === 'eula') {
       const dist = getDistance(target, source, this.allPlayers);
       damage = Math.max(1, dist);
-      VoiceManager.getInstance().playSkillVoice('eula', '浪花', source.id);
+      announceSkill(this.eventBus, source, '浪花', 'eula');
     }
 
     // 申鹤-劈观：使用杀指定目标后可给冰翎标记（在索要闪之前触发）
@@ -393,7 +517,7 @@ export class CardEffectManager {
 
     // 刻晴-玉衡：打出雷杀时触发语音
     if (source.heroId === 'keqing') {
-      VoiceManager.getInstance().playSkillVoice('keqing', '玉衡', source.id);
+      announceSkill(this.eventBus, source, '玉衡', 'keqing');
     }
 
     // 技能钩子：金鹏（魈）- 被杀时需来源出花色不同的额外杀
@@ -439,7 +563,7 @@ export class CardEffectManager {
           // 不可闪避
         } else if (cynoReq === 2) {
           this.eventBus.emit(GameEvent.Log, { message: `【素论】${source.name} 武器距离≥2，${target.name} 需要使用两张【闪】才能抵消！` });
-          VoiceManager.getInstance().playSkillVoice('cyno', '素论', source.id);
+          announceSkill(this.eventBus, source, '素论', 'cyno');
           const fc1 = await this.damageSystem.askForResponse(target, '闪', card, source, driver);
           if (fc1) { const fc2 = await this.damageSystem.askForResponse(target, '闪', card, source, driver); dodgeSuccess = !!fc2; }
           else { dodgeSuccess = false; }
@@ -485,7 +609,7 @@ export class CardEffectManager {
       // 申鹤-鹤归：杀造成伤害后给目标添加冰寒标记
       if (!target.isDead && source.heroId === 'shenhe' && this.skillManager) {
         this.skillManager.applyFrostMark(target, source.name, '鹤归');
-        VoiceManager.getInstance().playSkillVoice('shenhe', '鹤归', source.id);
+        announceSkill(this.eventBus, source, '鹤归', 'shenhe');
       }
 
       // 麒麟弓 / 甘雨-麟迹
@@ -496,7 +620,7 @@ export class CardEffectManager {
           this.eventBus.emit(GameEvent.Log, {
             message: `【麟迹】${source.name} 发动麟迹，默认拥有麒麟弓效果！`
           });
-          VoiceManager.getInstance().playSkillVoice('ganyu', '麟迹', source.id);
+          announceSkill(this.eventBus, source, '麟迹', 'ganyu');
           // 复用麒麟弓逻辑：弃置目标的坐骑
           const horseSlots: EquipmentType[] = [];
           if (target.equipZone[EquipmentType.DefensiveHorse]) horseSlots.push(EquipmentType.DefensiveHorse);
@@ -536,7 +660,7 @@ export class CardEffectManager {
     // 希格雯-温度：桃回复量+2
     const healAmount = (this.skillManager?.isSigewinneTempActive?.(source)) ? 3 : 1;
     this.eventBus.emit(GameEvent.Log, { message: `${source.name} 使用了 ${getCardDetail(card)}${healAmount > 1 ? '【温度】回复+2！' : ''}` });
-    if (healAmount > 1) VoiceManager.getInstance().playSkillVoice('sigewinne', '温度', source.id);
+    if (healAmount > 1) announceSkill(this.eventBus, source, '温度', 'sigewinne');
     await this.damageSystem.applyHpChange(source, healAmount);
     // 提纳里-生论：使用桃时可额外指定一名其他角色回复
     if (this.skillManager && source.heroId === 'tighnari') {
@@ -613,7 +737,7 @@ export class CardEffectManager {
         // 甘雨-霜华：万箭齐发造成伤害后给目标添加冰寒标记
         if (!target.isDead && source.heroId === 'ganyu' && card.name === '万箭齐发' && this.skillManager) {
           this.skillManager.applyFrostMark(target, source.name, '霜华');
-          VoiceManager.getInstance().playSkillVoice('ganyu', '霜华', source.id);
+          announceSkill(this.eventBus, source, '霜华', 'ganyu');
         }
       }
     }
@@ -622,13 +746,18 @@ export class CardEffectManager {
   // ======================== 决斗 ========================
 
   private async executeDuel(card: Card, source: PlayerState): Promise<boolean> {
-    const validTargets = this.allPlayers.filter(t => !t.isDead && t !== source);
+    const validTargets = this.getCardTargets('决斗', source);
     const driver = this.drivers.get(source.id)!;
     const targetId = await driver.promptTarget(source, validTargets.map(t => t.id), '决斗', this.buildContext(source.id));
     if (targetId === null) return false;
-    const target = validTargets.find(t => t.id === targetId)!;
+    const target = validTargets.find(t => t.id === targetId);
+    if (!target) return false;
+    if (this.skillManager?.getClorindeDuelConvert?.(source, card)) {
+      logCardConversion(this.eventBus, source, '决斗', [card], '决斗');
+      announceSkill(this.eventBus, source, '决斗');
+    }
 
-    this.eventBus.emit(GameEvent.Log, { message: `${source.name} 对 ${target.name} 发起了【决斗】！` });
+    this.eventBus.emit(GameEvent.Log, { message: `${source.name} 对 ${target.name} 发起了【决斗】（${getCardDetail(card)}）！` });
     this.eventBus.emit(GameEvent.CardTargeted, { sourceId: source.id, targetId: target.id, cardName: '决斗' });
 
     // 技能钩子：成为非延时锦囊目标（哥伦比娅-少女）
@@ -656,7 +785,7 @@ export class CardEffectManager {
         // 神里绫华-霜灭：决斗造成伤害后给目标添加冰寒标记
         if (!currentRespondent.isDead && source.heroId === 'ayaka' && this.skillManager) {
           this.skillManager.applyFrostMark(currentRespondent, source.name, '霜灭');
-          VoiceManager.getInstance().playSkillVoice('ayaka', '霜灭', source.id);
+          announceSkill(this.eventBus, source, '霜灭', 'ayaka');
         }
         return true;
       }
@@ -667,11 +796,7 @@ export class CardEffectManager {
 
   private async executeFireAttack(card: Card, source: PlayerState): Promise<boolean> {
     const driver = this.drivers.get(source.id)!;
-    const driverAny = driver as any;
-    // 火攻只能对敌方使用（非友方）
-    const validTargets = this.allPlayers.filter(t =>
-      !t.isDead && t.handCards.length > 0 && t !== source &&
-      (typeof driverAny.isEnemy === 'function' ? driverAny.isEnemy(source, t) : false));
+    const validTargets = this.getCardTargets('火攻', source);
     if (validTargets.length === 0) { this.eventBus.emit(GameEvent.Log, { message: '没有可攻击的目标。' }); return false; }
     const targetId = await driver.promptTarget(source, validTargets.map(t => t.id), '火攻', this.buildContext(source.id));
     if (targetId === null) return false;
@@ -776,7 +901,7 @@ export class CardEffectManager {
         message: `【三尸】兹白存活，【五谷丰登】多亮出1张牌（共${totalCards}张）。`
       });
       const zibai = this.allPlayers.find(p => p.heroId === 'zibai' && !p.isDead);
-      if (zibai) VoiceManager.getInstance().playSkillVoice('zibai', '三尸', zibai.id);
+      if (zibai) announceSkill(this.eventBus, zibai, '三尸', 'zibai');
     }
 
     // 从 source 开始按顺序选
@@ -875,10 +1000,7 @@ export class CardEffectManager {
   // ======================== 过河拆桥 ========================
 
   private async executeDismantle(card: Card, source: PlayerState): Promise<boolean> {
-    const validTargets = this.allPlayers.filter(t =>
-      !t.isDead && t !== source &&
-      (t.handCards.length > 0 || Object.values(t.equipZone).some(v => v !== null) || t.judgeZone.length > 0)
-    );
+    const validTargets = this.getCardTargets('过河拆桥', source);
 
     const driver = this.drivers.get(source.id)!;
     const targetId = await driver.promptTarget(source, validTargets.map(t => t.id), '过河拆桥', this.buildContext(source.id));
@@ -906,11 +1028,7 @@ export class CardEffectManager {
   // ======================== 顺手牵羊 ========================
 
   private async executeSnatch(card: Card, source: PlayerState): Promise<boolean> {
-    const validTargets = this.allPlayers.filter(t =>
-      !t.isDead && t !== source &&
-      getDistance(source, t, this.allPlayers) <= 1 &&
-      (t.handCards.length > 0 || Object.values(t.equipZone).some(v => v !== null) || t.judgeZone.length > 0)
-    );
+    const validTargets = this.getCardTargets('顺手牵羊', source);
 
     const driver = this.drivers.get(source.id)!;
     const targetId = await driver.promptTarget(source, validTargets.map(t => t.id), '顺手牵羊', this.buildContext(source.id));
@@ -941,9 +1059,7 @@ export class CardEffectManager {
   // ======================== 借刀杀人 ========================
 
   private async executeBorrowWeapon(card: Card, source: PlayerState): Promise<boolean> {
-    // 所有存活角色（用于目标选择，无武器的会变黑）
-    const allAlive = this.allPlayers.filter(p => !p.isDead && p !== source);
-    const weaponHolders = allAlive.filter(p => p.equipZone[EquipmentType.Weapon] !== null);
+    const weaponHolders = this.getBorrowWeaponTargets(source);
 
     if (weaponHolders.length === 0) {
       this.eventBus.emit(GameEvent.Log, { message: '场上没有持有武器的角色，【借刀杀人】无法使用。' });
@@ -958,10 +1074,7 @@ export class CardEffectManager {
     const borrowedWeapon = targetA.equipZone[EquipmentType.Weapon]!;
 
     // 选 targetA 能杀到的目标
-    const legalVictims = this.allPlayers.filter(t =>
-      !t.isDead && t !== targetA &&
-      getWeaponRange(targetA) >= getDistance(targetA, t, this.allPlayers)
-    );
+    const legalVictims = this.getBorrowVictims(targetA);
 
     if (legalVictims.length === 0) {
       this.eventBus.emit(GameEvent.Log, { message: `${targetA.name} 的武器射程内没有可攻击的目标。` });
@@ -1068,12 +1181,7 @@ export class CardEffectManager {
   // ======================== 延时锦囊 ========================
 
   private async executeTimeDelayedKit(card: Card, source: PlayerState, kitName: string): Promise<boolean> {
-    const limit = kitName === '兵粮寸断' ? 1 : 99;
-    const validTargets = this.allPlayers.filter(t =>
-      !t.isDead && t !== source &&
-      getDistance(source, t, this.allPlayers) <= limit &&
-      !t.judgeZone.some(c => c.name === kitName)
-    );
+    const validTargets = this.getCardTargets(kitName, source);
 
     // 无合法目标 → 直接失败，避免调用 promptTarget 造成卡死
     if (validTargets.length === 0) return false;
@@ -1148,7 +1256,7 @@ export class CardEffectManager {
           nullifyCard.cardSource = chooser;
           this.deck.sendToDiscard(nullifyCard);
           this.eventBus.emit(GameEvent.Log, {
-            message: `${chooser.name} 打出了一张【无懈可击】！`
+            message: `${chooser.name} 打出了 ${getCardDetail(nullifyCard)}！`
           });
           VoiceManager.getInstance().playCardVoice(chooser.gender, '无懈可击');
           this.eventBus.emit(GameEvent.CardResponded, {
