@@ -30,6 +30,7 @@ import static org.mockito.Mockito.verifyNoInteractions;
 
 /** Exercises an actual refused Redis connection; it never requires Docker or a Redis process. */
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
+        "app.content-import-file=../content/bootstrap/catalog.json",
         "spring.datasource.url=jdbc:h2:mem:account-redis-failure-tests;DB_CLOSE_DELAY=-1",
         "app.game-service-key=redis-failure-test-secret",
         "app.profile-cache.enabled=true",

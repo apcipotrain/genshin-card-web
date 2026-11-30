@@ -5,6 +5,7 @@
 import type { PlayerState, Card, GameContextSnapshot, ZoneSelection } from '../core/types.js';
 import { AIDriver } from './AIDriver.js';
 import { GameSession } from '../core/GameSession.js';
+import type { ContentCatalog } from '../data/heroes';
 
 /**
  * 为 AI Driver 的每个决策方法添加固定延迟。
@@ -24,10 +25,10 @@ export class DelayedAIDriver {
    *   - PVE: 从设置缓存读取（跟随 UI 设置动态变化）
    *   - PVP: 返回房间统一值
    */
-  constructor(playerId: number, getDelayMs: () => number, private session?: GameSession) {
+  constructor(playerId: number, getDelayMs: () => number, private session?: GameSession, catalog?: ContentCatalog) {
     this.playerId = playerId;
     this.getDelayMs = getDelayMs;
-    this.ai = new AIDriver(playerId);
+    this.ai = new AIDriver(playerId, catalog);
   }
 
   private delay(): Promise<void> {

@@ -5,7 +5,6 @@ import { EventBus } from '../src/core/EventBus';
 import { DeckManager } from '../src/core/DeckManager';
 import { DamageSystem } from '../src/core/DamageSystem';
 import { SkillManager } from '../src/core/skills/SkillManager';
-import { VoiceManager } from '../src/audio/VoiceManager';
 import { createPlayer } from '../src/core/Player';
 import { createCard, getCardDetail } from '../src/core/Card';
 import { CARD_DATA } from '../src/data/CardData';
@@ -26,7 +25,6 @@ function setup(heroIds: string[]) {
   const notices: any[] = [];
   bus.on(GameEvent.Log, event => logs.push(event.data));
   bus.on(GameEvent.SkillVoicePlay, event => notices.push(event.data));
-  VoiceManager.setEventBus(bus);
   return { players, bus, deck, damage, skills, logs, notices };
 }
 
@@ -34,9 +32,8 @@ function card(name = '杀') {
   return createCard(CARD_DATA.find(data => data.Name === name)!);
 }
 
-test('skill notices always leave an authoritative chronicle entry, even without a voice asset', t => {
+test('skill notices always leave an authoritative chronicle entry, even without a voice asset', () => {
   const game = setup(['no-voice-asset']);
-  t.after(() => VoiceManager.setEventBus(null));
   announceSkill(game.bus, game.players[0], '无语音被动');
   assert.deepEqual(game.logs, [{
     message: `${game.players[0].name} 触发了【无语音被动】。`, playerId: 0, skillName: '无语音被动',
@@ -44,18 +41,16 @@ test('skill notices always leave an authoritative chronicle entry, even without 
   assert.deepEqual(game.notices, [{ heroId: 'no-voice-asset', skillName: '无语音被动', playerId: 0 }]);
 });
 
-test('public conversion logs name every physical card with its suit and number', t => {
+test('public conversion logs name every physical card with its suit and number', () => {
   const game = setup(['nahida']);
-  t.after(() => VoiceManager.setEventBus(null));
   const originals = [card('无中生有'), card('火攻')];
   logCardConversion(game.bus, game.players[0], '比喻', originals, '决斗');
   for (const original of originals) assert.ok(game.logs[0].message.includes(getCardDetail(original)));
   assert.ok(game.logs[0].message.includes('【决斗】'));
 });
 
-test('Raiden and Itto immunities announce their actual owners only when they intercept', async t => {
+test('Raiden and Itto immunities announce their actual owners only when they intercept', async () => {
   const game = setup(['raiden', 'itto', 'shenhe']);
-  t.after(() => VoiceManager.setEventBus(null));
   const [raiden, itto, source] = game.players;
   assert.equal(game.skills.onBeforeSlashTarget(raiden, source).intercepted, true);
   assert.equal(game.skills.onBeforeSlashTarget(source, raiden).intercepted, false);
@@ -66,9 +61,8 @@ test('Raiden and Itto immunities announce their actual owners only when they int
   assert.equal(game.logs.filter(event => event.skillName).length, 2);
 });
 
-test('Hutao damage bonus and first kill healing each announce when the passive resolves', async t => {
+test('Hutao damage bonus and first kill healing each announce when the passive resolves', async () => {
   const game = setup(['hutao', 'shenhe']);
-  t.after(() => VoiceManager.setEventBus(null));
   const [hutao, target] = game.players;
   hutao.hp = 1;
   game.skills.getData(hutao.id).butterflyActive = true;
@@ -79,9 +73,8 @@ test('Hutao damage bonus and first kill healing each announce when the passive r
   assert.deepEqual(game.notices.map(event => event.skillName), ['幽蝶', '幽蝶']);
 });
 
-test('Dehya mercenary protection announces Dehya instead of the protected player', async t => {
+test('Dehya mercenary protection announces Dehya instead of the protected player', async () => {
   const game = setup(['dehya', 'shenhe']);
-  t.after(() => VoiceManager.setEventBus(null));
   const [dehya, target] = game.players;
   Object.assign(game.skills.getData(dehya.id), { mercenaryActive: true, mercenaryTargetId: target.id });
   assert.equal((await game.skills.onDehyaMercenaryProtect(target, 2)).protect, true);
@@ -91,9 +84,8 @@ test('Dehya mercenary protection announces Dehya instead of the protected player
   assert.ok(game.notices.some(event => event.playerId === dehya.id && event.skillName === '佣兵'));
 });
 
-test('Citlali prediction resolution emits one notice and consumes its prediction', t => {
+test('Citlali prediction resolution emits one notice and consumes its prediction', () => {
   const game = setup(['citlali']);
-  t.after(() => VoiceManager.setEventBus(null));
   game.players[0].hp = 3;
   game.skills.getData(0)._shamanPrediction = SuitType.Club;
   game.skills.checkCitlaliShamanResult(SuitType.Club);
@@ -103,9 +95,8 @@ test('Citlali prediction resolution emits one notice and consumes its prediction
   assert.equal(game.notices[0].skillName, '萨满');
 });
 
-test('damage modifiers announce War and Rose only when their effects apply', async t => {
+test('damage modifiers announce War and Rose only when their effects apply', async () => {
   const game = setup(['mavuika', 'navia']);
-  t.after(() => VoiceManager.setEventBus(null));
   const [source, target] = game.players;
   game.damage.naviaRoseHandler = (_player, ref) => game.skills.naviaRoseDamageLimit(ref);
   const fireSlash = { ...card(), element: ElementType.Pyro };
@@ -118,9 +109,8 @@ test('damage modifiers announce War and Rose only when their effects apply', asy
   assert.equal(game.notices.length, 0);
 });
 
-test('Xiao Goldenwing notice is attached to Xiao, and bard reveals all spent physical cards', async t => {
+test('Xiao Goldenwing notice is attached to Xiao, and bard reveals all spent physical cards', async () => {
   const game = setup(['xiao', 'venti']);
-  t.after(() => VoiceManager.setEventBus(null));
   const [xiao, venti] = game.players;
   assert.equal((await game.skills.onXiaoGoldenwingSlash(xiao, venti, card())).intercepted, true);
   assert.equal(game.notices[0].playerId, xiao.id);

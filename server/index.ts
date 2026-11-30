@@ -15,8 +15,9 @@ import { AccountApiClient } from './AccountApiClient.js';
 import { PvpSettlementQueue, type PendingSettlement } from './PvpSettlementQueue.js';
 import { RoomManager } from './RoomManager.js';
 import { GameHost } from './GameHost.js';
+import { ContentCatalogClient } from './ContentCatalogClient.js';
 import { ChatService, registerChat } from './ChatService.js';
-import { getNonGods, getGods, getHeroById } from '../src/data/heroes.js';
+import { installContentCatalog, type ContentCatalog } from '../src/data/heroes.js';
 
 const PORT = process.env.PORT ? parseInt(process.env.PORT) : 3457;
 
@@ -51,6 +52,7 @@ const accountManager = new AccountApiClient(
   process.env.ACCOUNT_API_URL || 'http://127.0.0.1:8080',
   process.env.GAME_SERVICE_KEY || '',
 );
+const contentCatalogClient = new ContentCatalogClient(process.env.ACCOUNT_API_URL || 'http://127.0.0.1:8080');
 const settlementQueue = new PvpSettlementQueue(
   process.env.SETTLEMENT_JOURNAL || fileURLToPath(new URL('../.runtime/pvp-settlements.json', import.meta.url)),
   entry => accountManager.settlePVP(entry.accountId, entry.amount, entry.role, entry.won, entry.operationId),
@@ -79,7 +81,15 @@ io.engine.on('connection_error', (err: any) => {
 const heroSelectState = new Map<string, {
   monarchSlotIndex: number;
   monarchHeroId?: string;
+  catalog: ContentCatalog;
 }>();
+// Selection finishes before account I/O creates a GameHost. Keep that transition exclusive.
+const startingRooms = new Set<string>();
+const loadingRoomCatalogs = new Set<string>();
+
+function catalogPayload(catalog: ContentCatalog) {
+  return { contentVersion: catalog.version, contentCatalog: catalog };
+}
 
 /** Keep room membership and the running match's online-player list in sync. */
 function releaseGamePlayer(roomId: string, socketId: string): void {
@@ -162,6 +172,7 @@ io.on('connection', (socket) => {
       const found = roomManager.findPlayer(data.token);
       if (found) {
         const hasActiveGame = gameHosts.has(found.roomId);
+        const roomCatalog = gameHosts.get(found.roomId)?.contentCatalog ?? heroSelectState.get(found.roomId)?.catalog;
 
         // 仅恢复房间等待状态（不自动恢复游戏中的 RemotePlayerDriver）
         // 避免用户刷新页面后被自动拉回旧对局导致新对局异常
@@ -173,6 +184,7 @@ io.on('connection', (socket) => {
         // 改为通知客户端存在可恢复的游戏，由客户端决定是否恢复
 
         socket.emit('reconnected', {
+          ...(roomCatalog ? catalogPayload(roomCatalog) : {}),
           roomId: found.roomId,
           room: roomManager.getPublicRoom(found.roomId),
           mySlotIndex: found.slotIndex,
@@ -416,11 +428,12 @@ io.on('connection', (socket) => {
     if (!room) return;
 
     // 防止竞态：如果已有活动游戏或选将已进行，拒绝重入
-    if (gameHosts.has(found.roomId)) return;
+    if (gameHosts.has(found.roomId) || startingRooms.has(found.roomId)) return;
     if (heroSelectState.has(found.roomId)) {
       socket.emit('error_msg', { reason: '选将已在进行中' });
       return;
     }
+    if (loadingRoomCatalogs.has(found.roomId)) return;
 
     // 检查是否是房主
     const hostSlot = room.slots.find(s => s.isHost);
@@ -435,6 +448,31 @@ io.on('connection', (socket) => {
       return;
     }
 
+    // A room pins its published version before any player chooses a hero. Account/content I/O
+    // may let another connection leave or change readiness, so validate the room again afterwards.
+    const initialSlots = JSON.stringify(room.slots);
+    const initialAiFill = room.aiFill;
+    let catalog: ContentCatalog;
+    loadingRoomCatalogs.add(found.roomId);
+    try {
+      catalog = await contentCatalogClient.latest();
+    } catch {
+      socket.emit('error_msg', { reason: '角色资料暂时无法加载，请稍后重试。' });
+      return;
+    } finally {
+      loadingRoomCatalogs.delete(found.roomId);
+    }
+    const currentRoom = roomManager.getRoom(found.roomId);
+    if (!socket.connected || socketToToken.get(socket.id) !== token || tokenToSocket.get(token) !== socket.id || !currentRoom ||
+      currentRoom.slots !== room.slots || currentRoom.aiFill !== initialAiFill ||
+      JSON.stringify(currentRoom.slots) !== initialSlots || !roomManager.isAllReady(found.roomId) ||
+      gameHosts.has(found.roomId) || startingRooms.has(found.roomId) || heroSelectState.has(found.roomId)) {
+      socket.emit('error_msg', { reason: '房间状态已变化，请重新准备后开始选将。' });
+      return;
+    }
+
+    // A failed/cancelled earlier selection must not leave picks that count as new answers.
+    for (const slot of room.slots) slot.heroId = undefined;
     // 获取所有真人玩家
     const realSlots = room.slots.filter(s => s.token !== null);
     // 随机确定主公（从所有8个槽位中选择，包含AI；真人+AI合计必为8人）
@@ -445,15 +483,16 @@ io.on('connection', (socket) => {
 
     // 如果选中的是AI主公，服务器自动为其选将，直接进入非主公选将
     if (!monarchSlot.token) {
-      const godsPool = [...getGods()].sort(() => Math.random() - 0.5);
-      const nonGodsPool = [...getNonGods()].sort(() => Math.random() - 0.5);
+      const godsPool = catalog.heroes.filter(hero => hero.isGod).sort(() => Math.random() - 0.5);
+      const nonGodsPool = catalog.heroes.filter(hero => !hero.isGod).sort(() => Math.random() - 0.5);
       const aiPick = [...godsPool.slice(0, 3), ...nonGodsPool.slice(0, 3)].sort(() => Math.random() - 0.5)[0];
-      const monarchHero = getHeroById(aiPick.id);
+      const monarchHero = catalog.heroes.find(hero => hero.id === aiPick.id);
       // AI君主直接将heroId写入slot
       monarchSlot.heroId = aiPick.id;
       heroSelectState.set(found.roomId, {
         monarchSlotIndex: monarchSlot.index,
         monarchHeroId: aiPick.id,
+        catalog,
       });
 
       // 广播主公结果
@@ -469,13 +508,13 @@ io.on('connection', (socket) => {
       for (const slot of realSlots) {
         if (slot.token) {
           const sid = tokenToSocket.get(slot.token);
-          if (sid) io.to(sid).emit('hero_select_monarch_picked', broadcastPayload);
+          if (sid) io.to(sid).emit('hero_select_monarch_picked', { ...catalogPayload(catalog), ...broadcastPayload });
         }
       }
 
       // 为每个非主公真人玩家生成3候选
       const usedIds = new Set<string>([aiPick.id]);
-      const allHeroes = [...getNonGods(), ...getGods()].filter(h => !usedIds.has(h.id));
+      const allHeroes = catalog.heroes.filter(h => !usedIds.has(h.id));
       const shuffled = [...allHeroes].sort(() => Math.random() - 0.5);
       const nonMonarchRealSlots = realSlots.filter(s => s.index !== monarchSlot.index);
       let cursor = 0;
@@ -486,9 +525,10 @@ io.on('connection', (socket) => {
         const pool = shuffled.slice(cursor, cursor + 3);
         cursor += 3;
         if (pool.length === 0) {
-          const fallback = [...getNonGods(), ...getGods()].filter(h => !usedIds.has(h.id));
+          const fallback = catalog.heroes.filter(h => !usedIds.has(h.id));
           const fb = fallback.slice(0, 3);
           io.to(sid).emit('hero_select_start', {
+            ...catalogPayload(catalog),
             candidates: fb.map(h => h.id),
             timeoutSec: 30,
             isMonarch: false,
@@ -496,6 +536,7 @@ io.on('connection', (socket) => {
           });
         } else {
           io.to(sid).emit('hero_select_start', {
+            ...catalogPayload(catalog),
             candidates: pool.map(h => h.id),
             timeoutSec: 30,
             isMonarch: false,
@@ -509,10 +550,11 @@ io.on('connection', (socket) => {
     // 人类主公：发送主公候选
     heroSelectState.set(found.roomId, {
       monarchSlotIndex: monarchSlot.index,
+      catalog,
     });
 
-    const gods = [...getGods()].sort(() => Math.random() - 0.5);
-    const nonGods = [...getNonGods()].sort(() => Math.random() - 0.5);
+    const gods = catalog.heroes.filter(hero => hero.isGod).sort(() => Math.random() - 0.5);
+    const nonGods = catalog.heroes.filter(hero => !hero.isGod).sort(() => Math.random() - 0.5);
     const monarchCandidates = [
       ...gods.slice(0, 3).map(h => h.id),
       ...nonGods.slice(0, 3).map(h => h.id),
@@ -521,6 +563,7 @@ io.on('connection', (socket) => {
     const monarchSocketId = tokenToSocket.get(monarchSlot.token!);
     if (monarchSocketId) {
       io.to(monarchSocketId).emit('hero_select_start', {
+        ...catalogPayload(catalog),
         candidates: monarchCandidates,
         timeoutSec: 30,
         isMonarch: true,
@@ -533,6 +576,7 @@ io.on('connection', (socket) => {
         const sid = tokenToSocket.get(slot.token);
         if (sid) {
           io.to(sid).emit('hero_select_waiting', {
+            ...catalogPayload(catalog),
             monarchPlayerName: monarchSlot.accountName || '主公',
             timeoutSec: 30,
           });
@@ -565,11 +609,16 @@ io.on('connection', (socket) => {
       return;
     }
 
+    const monarchHero = state.catalog.heroes.find(hero => hero.id === data?.heroId);
+    if (!monarchHero) {
+      socket.emit('error_msg', { reason: '所选角色不在本局配置中，请重新选择。' });
+      return;
+    }
+
     // 存储主公选择
     state.monarchHeroId = data.heroId;
     roomManager.setHero(token, data.heroId);
 
-    const monarchHero = getHeroById(data.heroId);
     const realSlots = room.slots.filter(s => s.token !== null);
 
     // 广播主公选择结果
@@ -578,6 +627,7 @@ io.on('connection', (socket) => {
         const sid = tokenToSocket.get(slot.token);
         if (sid) {
           io.to(sid).emit('hero_select_monarch_picked', {
+            ...catalogPayload(state.catalog),
             heroId: data.heroId,
             heroName: monarchHero?.name || '???',
             heroRegion: monarchHero?.region || '',
@@ -592,8 +642,8 @@ io.on('connection', (socket) => {
 
     // 为每个非主公真人玩家生成3个候选
     const usedIds = new Set<string>([data.heroId]);
-    const allNonGods = getNonGods();
-    const allGods = getGods();
+    const allNonGods = state.catalog.heroes.filter(hero => !hero.isGod);
+    const allGods = state.catalog.heroes.filter(hero => hero.isGod);
     const remaining = [...allNonGods, ...allGods].filter(h => !usedIds.has(h.id));
 
     const nonMonarchRealSlots = realSlots.filter(s => s !== monarchSlot);
@@ -610,6 +660,7 @@ io.on('connection', (socket) => {
       cursor += 3;
 
       io.to(sid).emit('hero_select_start', {
+        ...catalogPayload(state.catalog),
         candidates,
         timeoutSec: 30,
         isMonarch: false,
@@ -637,6 +688,12 @@ io.on('connection', (socket) => {
 
     // 防止竞态：如果游戏已对该房间启动，拒绝重复操作
     if (gameHosts.has(found.roomId)) return;
+
+    const selection = heroSelectState.get(found.roomId);
+    if (!selection || !selection.catalog.heroes.some(hero => hero.id === data?.heroId)) {
+      socket.emit('error_msg', { reason: '所选角色不在本局配置中，请重新选择。' });
+      return;
+    }
 
     roomManager.setHero(token, data.heroId);
 
@@ -727,6 +784,7 @@ io.on('connection', (socket) => {
 
 /** 检查是否所有真人已选好武将，若是则统一启动游戏 */
 function checkAllSelectedAndStart(roomId: string, _token: string): void {
+  if (startingRooms.has(roomId) || gameHosts.has(roomId)) return;
   const room = roomManager.getRoom(roomId);
   if (!room) { console.log('[DEBUG:select] room not found:', roomId); return; }
 
@@ -745,18 +803,20 @@ function checkAllSelectedAndStart(roomId: string, _token: string): void {
   }
 
   const monarchSlotIndex = selectState.monarchSlotIndex;
+  startingRooms.add(roomId);
   heroSelectState.delete(roomId);
 
   // 广播选将结果
   io.to(roomId).emit('hero_select_result', {
+    ...catalogPayload(selectState.catalog),
     picks: realSlots.map(s => ({ slotIndex: s.index, heroId: s.heroId, name: s.accountName })),
   });
 
   // 启动游戏（带错误处理）
-  startGameForRoom(roomId, monarchSlotIndex).catch(err => {
+  startGameForRoom(roomId, monarchSlotIndex, selectState.catalog).catch(err => {
     console.error(`[Server] 启动游戏失败(${roomId}):`, err?.message || err);
     io.to(roomId).emit('game_over', { roomId, error: String(err?.message || err) });
-  });
+  }).finally(() => startingRooms.delete(roomId));
 }
 
 /** 判断某角色是否属于胜利方 */
@@ -769,7 +829,7 @@ function isWinnerRole(role: string, winner: string): boolean {
 
 // ==================== 启动游戏 ====================
 
-async function startGameForRoom(roomId: string, monarchSlotIndex?: number): Promise<void> {
+async function startGameForRoom(roomId: string, monarchSlotIndex: number | undefined, catalog: ContentCatalog): Promise<void> {
   // 防御性检查：禁止对已有 GameHost 的房间重复启动游戏（防止竞态条件）
   if (gameHosts.has(roomId)) {
     console.warn(`[startGameForRoom] 房间 ${roomId} 已有活动游戏，忽略重复启动`);
@@ -782,6 +842,7 @@ async function startGameForRoom(roomId: string, monarchSlotIndex?: number): Prom
     const room = roomManager.getRoom(roomId);
     if (!room) return;
     const initialSlots = JSON.stringify(room.slots);
+    const initialAiFill = room.aiFill;
 
     // 收集未分配的非神英雄给AI（排除已有heroId的AI，如AI主公）
     const usedHeroIds = new Set<string>();
@@ -794,7 +855,7 @@ async function startGameForRoom(roomId: string, monarchSlotIndex?: number): Prom
       }
     }
 
-    const availableForAI = [...getNonGods()].filter(h => !usedHeroIds.has(h.id)).sort(() => Math.random() - 0.5);
+    const availableForAI = catalog.heroes.filter(hero => !hero.isGod && !usedHeroIds.has(hero.id)).sort(() => Math.random() - 0.5);
     const neededAiCount = room.aiFill - aiAlreadyHasHero;
     const aiHeroIds = availableForAI.slice(0, neededAiCount).map(h => h.id);
 
@@ -807,7 +868,7 @@ async function startGameForRoom(roomId: string, monarchSlotIndex?: number): Prom
       accountMap.set(token, acct);
     }));
     const currentRoom = roomManager.getRoom(roomId);
-    if (!currentRoom || currentRoom.slots !== room.slots || currentRoom.aiFill !== room.aiFill ||
+    if (!currentRoom || currentRoom.slots !== room.slots || currentRoom.aiFill !== initialAiFill ||
       JSON.stringify(currentRoom.slots) !== initialSlots || gameHosts.has(roomId)) {
       io.to(roomId).emit('error_msg', { reason: '房间成员已变化，请重新开始选将' });
       return;
@@ -822,6 +883,7 @@ async function startGameForRoom(roomId: string, monarchSlotIndex?: number): Prom
       accountMap,
       tokenToSocket,
       monarchSlotIndex,
+      catalog,
     );
 
     gameHosts.set(roomId, host);
@@ -846,6 +908,7 @@ async function startGameForRoom(roomId: string, monarchSlotIndex?: number): Prom
           if (playerId !== undefined) {
             const sanitizedPlayers = host.getSanitizedPlayers(playerId);
             io.to(socketId).emit('game_start', {
+              ...catalogPayload(host.contentCatalog),
               roomId,
               players: sanitizedPlayers,
               yourPlayerId: playerId,
@@ -967,8 +1030,10 @@ app.get('/api/health', (_req: any, res: any) => {
 
 try {
   if (!await accountManager.health()) throw new Error('账号服务未就绪');
+  const catalog = installContentCatalog(await contentCatalogClient.latest());
+  console.log(`[Content] 已载入数据库角色配置 ${catalog.version}，${catalog.heroes.length} 位角色`);
 } catch {
-  console.error('Java 账号服务未就绪，请先运行 npm run backend，或使用 npm start');
+  console.error('Java 账号或角色配置服务未就绪，请先运行 npm run backend，或使用 npm start');
   process.exit(1);
 }
 void settlementQueue.flush();

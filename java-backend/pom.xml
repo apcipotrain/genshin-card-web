@@ -24,7 +24,14 @@
   </dependencies>
   <build>
     <finalName>genshin-card-backend</finalName>
+    <testResources>
+      <testResource><directory>src/test/resources</directory></testResource>
+      <testResource><directory>../content/bootstrap</directory></testResource>
+    </testResources>
     <plugins>
+      <plugin><groupId>org.apache.maven.plugins</groupId><artifactId>maven-jar-plugin</artifactId>
+        <configuration><excludes><exclude>content-seed.json</exclude><exclude>catalog.json</exclude></excludes></configuration>
+      </plugin>
       <plugin><groupId>org.springframework.boot</groupId><artifactId>spring-boot-maven-plugin</artifactId></plugin>
       <plugin>
         <groupId>org.apache.maven.plugins</groupId><artifactId>maven-surefire-plugin</artifactId>

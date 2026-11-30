@@ -329,8 +329,8 @@ export interface VoicePlayEventDetail {
 export class VoiceManager {
   private static instance: VoiceManager;
 
-  /** 服务端 EventBus 引用（PVP 模式下用于广播语音事件到客户端） */
-  private static eventBus: EventBus | null = null;
+  /** 每个服务端对局独立广播；弱引用不延长已结束房间的生命周期。 */
+  private static readonly serverInstances = new WeakMap<EventBus, VoiceManager>();
 
   /** 是否为浏览器环境（服务端 Node.js 无 DOM / Audio API，直接降级为空操作） */
   private readonly isBrowser: boolean = typeof window !== 'undefined' && typeof document !== 'undefined';
@@ -339,22 +339,26 @@ export class VoiceManager {
   private volume: number = 0.7;
   private currentAudio: HTMLAudioElement | null = null;
 
-  constructor() {
+  constructor(private readonly eventBus: EventBus | null = null) {
     if (this.isBrowser) {
       this.loadSettings();
     }
   }
 
-  static getInstance(): VoiceManager {
+  static getInstance(eventBus?: EventBus): VoiceManager {
     if (!VoiceManager.instance) {
       VoiceManager.instance = new VoiceManager();
     }
+    // 浏览器的设置和音频播放继续共用单实例；服务端必须显式指定所属对局。
+    if (eventBus && !VoiceManager.instance.isBrowser) {
+      let instance = VoiceManager.serverInstances.get(eventBus);
+      if (!instance) {
+        instance = new VoiceManager(eventBus);
+        VoiceManager.serverInstances.set(eventBus, instance);
+      }
+      return instance;
+    }
     return VoiceManager.instance;
-  }
-
-  /** 设置服务端 EventBus（PVP 模式下由 GameHost 调用） */
-  static setEventBus(bus: EventBus | null): void {
-    VoiceManager.eventBus = bus;
   }
 
   // ==================== 设置管理 ====================
@@ -409,9 +413,7 @@ export class VoiceManager {
   playSkillVoice(heroId: string, skillName: string, playerId?: number): void {
     // 服务端：通过 EventBus 广播语音事件到所有客户端
     if (!this.isBrowser) {
-      if (VoiceManager.eventBus) {
-        VoiceManager.eventBus.emit(GameEvent.SkillVoicePlay, { heroId, skillName, playerId });
-      }
+      this.eventBus?.emit(GameEvent.SkillVoicePlay, { heroId, skillName, playerId });
       return;
     }
 
@@ -486,9 +488,7 @@ export class VoiceManager {
   playCardVoice(gender: string, cardName: string): void {
     // 服务端：通过 EventBus 广播出牌语音事件到所有客户端
     if (!this.isBrowser) {
-      if (VoiceManager.eventBus) {
-        VoiceManager.eventBus.emit(GameEvent.CardVoicePlay, { gender, cardName });
-      }
+      this.eventBus?.emit(GameEvent.CardVoicePlay, { gender, cardName });
       return;
     }
 

@@ -5,6 +5,7 @@
 import { router } from './router';
 import { socketManager } from '../network/SocketManager';
 import { ALL_HEROES, HeroData, getHeroById } from '../data/heroes';
+import { escapeHtml } from './escapeHtml';
 import { VoiceManager } from '../audio/VoiceManager';
 import { cacheGet, cacheSave, syncAllSettings } from '../data/SettingsCache';
 import { syncPVEStarsFromServer, getPVEStarRecords } from '../data/PVELevels';
@@ -552,22 +553,22 @@ export class HomePage {
         '枫丹': '⚖️', '纳塔': '🔥', '挪德卡莱': '❄️'
       };
       html += `<div class="compendium-region">
-        <div class="compendium-region-header">${regionEmoji[region] || '📍'} ${region}（${heroes.length}人）</div>
+        <div class="compendium-region-header">${regionEmoji[region] || '📍'} ${escapeHtml(region)}（${heroes.length}人）</div>
         <div class="compendium-hero-grid">`;
 
       for (const hero of heroes) {
         const imgSrc = `Resources/Characters/${hero.name}.png`;
         const godBadge = hero.isGod ? '<span class="hero-god-badge">★神</span>' : '';
         const elemClass = `card-${(hero.element || '无')}`;
-        html += `<div class="compendium-hero-card ${elemClass}" data-hero-id="${hero.id}">
+        html += `<div class="compendium-hero-card ${escapeHtml(elemClass)}" data-hero-id="${escapeHtml(hero.id)}">
           <div class="compendium-hero-img">
-            <img src="${imgSrc}" alt="${hero.name}" loading="lazy"
+            <img src="${escapeHtml(imgSrc)}" alt="${escapeHtml(hero.name)}" loading="lazy"
                  onerror="this.style.display='none';this.parentElement.querySelector('.hero-fb').style.display='flex';">
-            <div class="hero-fb" style="display:none;">${hero.name.charAt(0)}</div>
+            <div class="hero-fb" style="display:none;">${escapeHtml(hero.name.charAt(0))}</div>
           </div>
-          <div class="compendium-hero-name">${godBadge}${hero.name}</div>
-          <div class="compendium-hero-title">${hero.title}</div>
-          <div class="compendium-hero-meta">${hero.element} · ${hero.maxHp}血</div>
+          <div class="compendium-hero-name">${godBadge}${escapeHtml(hero.name)}</div>
+          <div class="compendium-hero-title">${escapeHtml(hero.title)}</div>
+          <div class="compendium-hero-meta">${escapeHtml(hero.element)} · ${hero.maxHp}血</div>
         </div>`;
       }
 
@@ -599,10 +600,11 @@ export class HomePage {
 
     const imgSrc = `Resources/Characters/${hero.name}.png`;
     const godBadge = hero.isGod ? ' <span style="color:var(--gold);">★神</span>' : '';
-    const roleTag = (hero as any).role
-      ? ` <span class="hero-role-tag role-${(hero as any).role}">${(hero as any).role}</span>` : '';
+    const roleClass = ['输出', '防御', '爆发', '控制', '辅助', '娱乐'].includes(hero.role) ? `role-${hero.role}` : '';
+    const roleTag = hero.role
+      ? ` <span class="hero-role-tag ${roleClass}">${escapeHtml(hero.role)}</span>` : '';
     const skillsHtml = hero.skills
-      ? hero.skills.map(s => `<div class="compendium-skill"><strong>${s.name}</strong>：${s.desc}</div>`).join('')
+      ? hero.skills.map(s => `<div class="compendium-skill"><strong>${escapeHtml(s.name)}</strong>：${escapeHtml(s.desc)}</div>`).join('')
       : '<div class="compendium-skill">暂无技能描述</div>';
 
     const detailOverlay = document.createElement('div');
@@ -613,13 +615,13 @@ export class HomePage {
         <button class="hero-info-close" id="compendium-detail-close">✕</button>
         <div class="hero-info-layout">
           <div class="hero-info-img">
-            <img src="${imgSrc}" alt="${hero.name}"
+            <img src="${escapeHtml(imgSrc)}" alt="${escapeHtml(hero.name)}"
                  onerror="this.style.display='none';this.parentElement.querySelector('.char-fallback').style.display='flex';">
-            <div class="char-fallback" style="display:none;width:100%;height:100%;">${hero.name.charAt(0)}</div>
+            <div class="char-fallback" style="display:none;width:100%;height:100%;">${escapeHtml(hero.name.charAt(0))}</div>
           </div>
           <div class="hero-info-detail">
-            <h2>${hero.name}${godBadge}${roleTag}</h2>
-            <div class="hero-info-subtitle">${hero.title} · ${hero.region} · ${hero.element} · ${hero.gender === 'male' ? '♂男' : '♀女'}</div>
+            <h2>${escapeHtml(hero.name)}${godBadge}${roleTag}</h2>
+            <div class="hero-info-subtitle">${escapeHtml(hero.title)} · ${escapeHtml(hero.region)} · ${escapeHtml(hero.element)} · ${hero.gender === 'male' ? '♂男' : '♀女'}</div>
             <div class="hero-info-meta">
               <span class="hero-info-tag">❤ 体力上限${hero.maxHp}</span>
             </div>

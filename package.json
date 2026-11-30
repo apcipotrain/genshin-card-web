@@ -7,9 +7,10 @@
     "dev": "vite",
     "build": "vite build",
     "typecheck": "tsc --noEmit && tsc -p server/tsconfig.json --noEmit",
-    "test": "node --import tsx --test tests/GameSession.test.ts tests/BackgroundAssets.test.ts tests/ChatService.test.ts tests/AccountApiClient.test.ts tests/PvpSettlementQueue.test.ts tests/BattleInteractions.test.ts tests/EquipEffectManager.test.ts tests/GameTiming.test.ts tests/CardConversionLog.test.ts tests/SkillLogging.test.ts tests/SkillRules.test.ts tests/PvpSeating.test.ts",
+    "test": "node --import tsx --import ./tests/setup-content.ts --test tests/GameSession.test.ts tests/BackgroundAssets.test.ts tests/ChatService.test.ts tests/AccountApiClient.test.ts tests/PvpSettlementQueue.test.ts tests/BattleInteractions.test.ts tests/EquipEffectManager.test.ts tests/GameTiming.test.ts tests/CardConversionLog.test.ts tests/SkillLogging.test.ts tests/SkillRules.test.ts tests/PvpSeating.test.ts tests/SkillCatalogBindings.test.ts tests/PvpContentVersion.test.ts tests/PvpVoiceIsolation.test.ts tests/ContentCatalog.test.ts tests/SocketContentCatalog.test.ts tests/ContentHtml.test.ts tests/LevelCatalog.test.ts tests/LevelPage.test.ts tests/DatabaseRules.test.ts",
     "test:backend:smoke": "node scripts/smoke-backend.mjs",
-    "test:game:stress": "node --import tsx scripts/stress-games.ts",
+    "test:content:smoke": "node --import tsx scripts/smoke-content.mjs",
+    "test:game:stress": "node --import tsx --import ./tests/setup-content.ts scripts/stress-games.ts",
     "preview": "vite preview",
     "server": "node scripts/game-server.mjs",
     "backend": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/java-backend.ps1 -Task run",
@@ -19,7 +20,9 @@
     "redis:start": "docker compose up -d --wait redis",
     "redis:stop": "docker compose stop redis",
     "redis:status": "docker compose ps redis",
-    "start": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/dev.ps1"
+    "start": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/dev.ps1",
+    "content:import": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/content-import.ps1",
+    "content:docs": "node scripts/content/export-docs.mjs"
   },
   "dependencies": {
     "express": "^4.21.0",

@@ -7,7 +7,8 @@ import {
   IPlayerDriver, PlayerState, Card, GameContextSnapshot, ZoneSelection
 } from '../core/types';
 import { getCardDetail, isSlash, getCardColor } from '../core/Card';
-import { getWeaponRange, getRoleChineseName, getHandLimit } from '../core/Player';
+import { getWeaponRange, getRoleChineseName, getHandLimit, getResponseCards, getResponseConversionLabel, getPlayPhaseHint,
+  getEquipmentSkillActions, getEquipmentSkillPlayChoice, getDefaultCompositeSelection } from '../core/Player';
 import { getDistance } from '../core/DistanceCalc';
 
 /**
@@ -155,8 +156,7 @@ export class WebUIDriver implements IPlayerDriver {
 
       const title = document.createElement('div');
       title.className = 'hand-title';
-      const zibaiHint = state.heroId === 'zibai' && ctx.cardsPlayedThisPhase !== undefined
-        ? ` — 第${ctx.cardsPlayedThisPhase + 1}张` : '';
+      const zibaiHint = getPlayPhaseHint(state, ctx);
       title.textContent = `🎴 你的手牌 (上限: ${getHandLimit(state)})${zibaiHint} - 点击出牌`;
       handArea.appendChild(title);
 
@@ -172,13 +172,14 @@ export class WebUIDriver implements IPlayerDriver {
         cardsDiv.appendChild(cardEl);
       }
 
-      // 丈八蛇矛按钮
-      const weapon = state.equipZone.Weapon;
-      if (weapon?.name === '丈八蛇矛' && state.handCards.length >= 2) {
+      // 数据库规则提供可用的装备动作，旧驱动只负责渲染。
+      for (const action of getEquipmentSkillActions(state)) {
+        const choice = getEquipmentSkillPlayChoice(action.id);
+        if (choice === null) continue;
         const zhanBaBtn = document.createElement('button');
         zhanBaBtn.className = 'card-btn zhanba-btn';
-        zhanBaBtn.textContent = '⚔️ 丈八蛇矛合成杀';
-        zhanBaBtn.addEventListener('click', () => resolve(-2));
+        zhanBaBtn.textContent = `⚔️ ${action.name} · ${action.description}`;
+        zhanBaBtn.addEventListener('click', () => resolve(choice));
         cardsDiv.appendChild(zhanBaBtn);
       }
 
@@ -300,32 +301,14 @@ export class WebUIDriver implements IPlayerDriver {
       const list = document.createElement('div');
       list.className = 'target-list';
 
-      let validCards: Card[];
-      const nilouStance = ctx.nilouStance || '水环';
-      if (cardName.startsWith('花色:')) {
-        const parts = cardName.split(':');
-        // 格式：花色:显示符号:原始花色 或 花色:原始花色（兼容旧格式）
-        const suit = parts.length >= 3 ? parts[2] : parts[1];
-        validCards = state.handCards.filter(c => c.suit === suit);
-      } else if (cardName === '杀') {
-        validCards = state.handCards.filter(c => 
-          isSlash(c) || this.isNilouStanceConvert(state, c, '杀', nilouStance)
-        );
-      } else if (cardName === '闪') {
-        validCards = state.handCards.filter(c => 
-          c.name === '闪' || this.isNilouStanceConvert(state, c, '闪', nilouStance)
-        );
-      } else {
-        validCards = state.handCards.filter(c => c.name === cardName);
-      }
+      const validCards = getResponseCards(state, cardName, ctx, false, true);
 
       for (const card of validCards) {
         const btn = document.createElement('button');
         btn.className = 'target-btn';
-        const isConverted = !isSlash(card) && this.isNilouStanceConvert(state, card, '杀', nilouStance);
-        const isDodgeConverted = card.name !== '闪' && this.isNilouStanceConvert(state, card, '闪', nilouStance);
-        if (isConverted || isDodgeConverted) {
-          btn.textContent = `🔄 ${getCardDetail(card)} (当${isConverted ? '杀' : '闪'}使用)`;
+        const converted = getResponseConversionLabel(state, card, cardName, ctx, true);
+        if (converted) {
+          btn.textContent = `🔄 ${getCardDetail(card)} (当${converted}使用)`;
         } else {
           btn.textContent = getCardDetail(card);
         }
@@ -351,16 +334,7 @@ export class WebUIDriver implements IPlayerDriver {
   }
 
   /** 判断妮露的牌是否可以当指定的牌使用 */
-  private isNilouStanceConvert(state: PlayerState, card: Card, targetName: string, stance: string): boolean {
-    if (state.heroId !== 'nilou') return false;
-    if (targetName === '闪' && stance === '水环') {
-      return card.suit === 'Spade' || card.suit === 'Club';
-    }
-    if (targetName === '杀' && stance === '水月') {
-      return card.suit === 'Heart' || card.suit === 'Diamond';
-    }
-    return false;
-  }
+
 
   async promptZone(
     state: PlayerState,
@@ -417,12 +391,7 @@ export class WebUIDriver implements IPlayerDriver {
   }
 
   async promptZhanBa(state: PlayerState, ctx: GameContextSnapshot): Promise<[number, number] | null> {
-    // 简化：选前两张非杀牌
-    const nonSlashes = state.handCards.filter(c => !isSlash(c));
-    if (nonSlashes.length >= 2) {
-      return [state.handCards.indexOf(nonSlashes[0]), state.handCards.indexOf(nonSlashes[1])];
-    }
-    return [0, 1];
+    return getDefaultCompositeSelection(state) as [number, number];
   }
 
   async promptDiscard(state: PlayerState, ctx: GameContextSnapshot): Promise<number> {

@@ -1,0 +1,69 @@
+{
+  "identifiers": [
+    {
+      "label": "96-character identifier",
+      "value": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "accepted": true
+    },
+    {
+      "label": "97-character identifier",
+      "value": "ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "accepted": false
+    },
+    {
+      "label": "colon in identifier",
+      "value": "contract:skill",
+      "accepted": false
+    }
+  ],
+  "ruleNodes": [
+    {
+      "label": "supported class expression",
+      "accepted": true,
+      "node": {
+        "type": "VariableDeclaration",
+        "kind": "const",
+        "declarations": [
+          {
+            "type": "VariableDeclarator",
+            "id": {
+              "type": "Identifier",
+              "name": "ContractRuleClass"
+            },
+            "init": {
+              "type": "ClassExpression",
+              "id": null,
+              "superClass": null,
+              "body": {
+                "type": "ClassBody",
+                "body": [
+                  {
+                    "type": "PropertyDefinition",
+                    "key": {
+                      "type": "Identifier",
+                      "name": "value"
+                    },
+                    "value": {
+                      "type": "Literal",
+                      "value": 42
+                    },
+                    "computed": false,
+                    "static": false
+                  }
+                ]
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "label": "unsupported nested Program",
+      "accepted": false,
+      "node": {
+        "type": "Program",
+        "body": []
+      }
+    }
+  ]
+}

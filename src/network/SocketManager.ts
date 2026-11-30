@@ -3,6 +3,13 @@
 // ============================================================
 
 import { io, Socket } from 'socket.io-client';
+import { installContentCatalog } from '../data/heroes';
+
+const CATALOG_EVENTS = new Set([
+  'hero_select_start', 'hero_select_waiting', 'hero_select_monarch_picked',
+  'hero_select_result', 'game_start',
+]);
+const MATCH_DATA_EVENTS = new Set(['game_event', 'prompt', 'prompt_closed', 'game_over']);
 
 /** 客户端等级进度计算（与服务器 AccountManager 一致） */
 function buildCumulative(): { level: number; totalExp: number }[] {
@@ -46,6 +53,7 @@ class SocketManager {
   private _isConnected = false;
   private _account: { id: string; name: string; nickname?: string; avatar?: string; level?: number; exp?: number; currentLevelExp?: number; nextLevelExp?: number } | null = null;
   private _token: string | null = null;
+  private contentBlocked = false;
 
   /** 连接到服务器 */
   connect(url?: string): void {
@@ -111,6 +119,25 @@ class SocketManager {
 
     for (const event of serverEvents) {
       this.socket.on(event, (data: any) => {
+        if (CATALOG_EVENTS.has(event) || (event === 'reconnected' && data?.contentCatalog)) {
+          try {
+            if (!data?.contentCatalog || data.contentVersion !== data.contentCatalog.version) {
+              throw new Error('角色配置版本缺失或不一致');
+            }
+            // Keep dispatch synchronous: the server may send the first prompt immediately
+            // after game_start, and every listener must already see this match's catalog.
+            installContentCatalog(data.contentCatalog);
+            // Selection previews may be valid after a rejected match, but only a validated
+            // game_start permits live match events and player prompts again.
+            if (event === 'game_start') this.contentBlocked = false;
+          } catch {
+            this.contentBlocked = true;
+            this.emitLocal('__content_error', { reason: '角色资料版本不匹配，请返回房间重新进入。' });
+            this.emitLocal('error_msg', { reason: '角色资料版本无法加载，请刷新页面后重新加入。' });
+            return;
+          }
+        }
+        if (this.contentBlocked && MATCH_DATA_EVENTS.has(event)) return;
         // Authentication payloads contain bearer tokens; keep them out of logs.
         if (!['login_result', 'signup_result', 'logged_in'].includes(event)) {
           console.log(`[SocketManager] 收到服务端事件: "${event}"`);
@@ -178,6 +205,7 @@ class SocketManager {
       this._isConnected = false;
     }
     this.eventHandlers.clear();
+    this.contentBlocked = false;
   }
 
   /** 监听服务器事件 */
@@ -207,7 +235,7 @@ class SocketManager {
 
   /** 清除本局游戏相关的所有本地监听器（game_event, prompt, game_start, game_over等），防止下局数据残留 */
   removeGameListeners(): void {
-    const gameEvents = ['game_event', 'prompt', 'game_start', 'game_over',
+    const gameEvents = ['game_event', 'prompt', 'game_start', 'game_over', '__content_error',
       'hero_select_start', 'hero_select_result', 'hero_select_waiting', 'hero_select_monarch_picked'];
     for (const event of gameEvents) {
       const handlers = this.eventHandlers.get(event);

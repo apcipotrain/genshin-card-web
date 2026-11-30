@@ -16,13 +16,13 @@ import { GameSession } from '../src/core/GameSession.js';
 import { DEFAULT_AI_DECISION_DELAY_MS } from '../src/core/GameTiming.js';
 import { GameFlowController } from '../src/core/GameFlowController.js';
 import { SkillManager } from '../src/core/skills/SkillManager.js';
+import { bindRuleCatalog } from '../src/core/rules/RuleRuntime.js';
 import { DelayedAIDriver } from '../src/ai/DelayedAIDriver.js';
 import { RemotePlayerDriver } from './RemotePlayerDriver.js';
 import { serializeForPvpViewer } from './PvpVisibility.js';
 import { arrangePvpSeats } from './PvpSeating.js';
-import { VoiceManager } from '../src/audio/VoiceManager.js';
 import { CARD_DATA } from '../src/data/CardData.js';
-import { HeroData, getHeroById } from '../src/data/heroes.js';
+import { getContentCatalog, type ContentCatalog } from '../src/data/heroes.js';
 import type { Account } from './AccountManager.js';
 import type { RoomSlot } from './RoomManager.js';
 
@@ -36,6 +36,7 @@ interface PlayerSlotInfo {
 }
 
 export class GameHost {
+  readonly contentCatalog: ContentCatalog;
   private roomId: string;
   private io: SocketIOServer;
   private eventBus!: EventBus;
@@ -71,9 +72,11 @@ export class GameHost {
     accountMap: Map<string, Omit<Account, 'passwordHash'>>,
     tokenToSocket: Map<string, string>, // token → socketId
     monarchSlotIndex?: number,
+    contentCatalog: ContentCatalog = getContentCatalog(),
   ) {
     this.roomId = roomId;
     this.io = io;
+    this.contentCatalog = contentCatalog;
 
     // 对局座位独立于房间槽位：先排主公与随机座次，再生成连续的 playerId。
     // 保留原 slot.index，供选将、账号与连接映射使用；不改动房间数组。
@@ -92,7 +95,7 @@ export class GameHost {
       const isReal = slot.token !== null;
       const account = isReal && slot.token ? accountMap.get(slot.token) || null : null;
       const socketId = isReal && slot.token ? (tokenToSocket.get(slot.token) || null) : null;
-      const hero = slot.heroId ? getHeroById(slot.heroId) : null;
+      const hero = slot.heroId ? this.contentCatalog.heroes.find(hero => hero.id === slot.heroId) : null;
 
       const player: PlayerState = {
         id: playerId,
@@ -155,7 +158,8 @@ export class GameHost {
       // 如果该AI已有heroId（如AI主公在选将阶段已确定），跳过
       if (p.heroId && p.heroId !== 'unknown') continue;
       if (heroesForAI && aiHeroIndex < heroesForAI.length) {
-        const hero = getHeroById(heroesForAI[aiHeroIndex++]);
+        const heroId = heroesForAI[aiHeroIndex++];
+        const hero = this.contentCatalog.heroes.find(hero => hero.id === heroId);
         if (hero) {
           p.heroId = hero.id;
           p.name = hero.name;
@@ -170,9 +174,8 @@ export class GameHost {
     }
 
     // ==================== 创建核心组件 ====================
+    bindRuleCatalog(this.players, this.contentCatalog);
     this.eventBus = new EventBus();
-    // 注入 EventBus 到 VoiceManager，使服务端 voice hook 通过 GameEvent.SkillVoicePlay 广播
-    VoiceManager.setEventBus(this.eventBus);
     this.deck = new DeckManager(this.eventBus);
     this.deck.init(CARD_DATA);
 
@@ -180,17 +183,17 @@ export class GameHost {
     this.drivers = new Map();
     for (const [pid, slotInfo] of this.playerSlotMap) {
       if (slotInfo.isAI) {
-        this.drivers.set(pid, new DelayedAIDriver(pid, () => DEFAULT_AI_DECISION_DELAY_MS, this.session));
+        this.drivers.set(pid, new DelayedAIDriver(pid, () => DEFAULT_AI_DECISION_DELAY_MS, this.session, this.contentCatalog));
       } else if (slotInfo.socketId) {
         const socket = this.io.sockets.sockets.get(slotInfo.socketId);
         if (socket) {
           this.drivers.set(pid, new RemotePlayerDriver(pid, socket, this.session));
         } else {
           // 断线了，用AI暂代
-          this.drivers.set(pid, new DelayedAIDriver(pid, () => DEFAULT_AI_DECISION_DELAY_MS, this.session));
+          this.drivers.set(pid, new DelayedAIDriver(pid, () => DEFAULT_AI_DECISION_DELAY_MS, this.session, this.contentCatalog));
         }
       } else {
-        this.drivers.set(pid, new DelayedAIDriver(pid, () => DEFAULT_AI_DECISION_DELAY_MS, this.session));
+        this.drivers.set(pid, new DelayedAIDriver(pid, () => DEFAULT_AI_DECISION_DELAY_MS, this.session, this.contentCatalog));
       }
     }
 
@@ -202,7 +205,7 @@ export class GameHost {
     );
 
     // SkillManager
-    this.skillManager = new SkillManager(this.deck, this.eventBus, this.damageSystem, this.drivers, this.players);
+    this.skillManager = new SkillManager(this.deck, this.eventBus, this.damageSystem, this.drivers, this.players, this.contentCatalog);
     (this.cardEffectManager.skillManager as any) = this.skillManager as any;
     (this.damageSystem.skillManager as any) = this.skillManager as any;
 
@@ -345,7 +348,7 @@ export class GameHost {
       // 游戏进行中：标记逃跑，用AI接替
       this.escapedPlayerIds.add(playerId);
       if (this.drivers) {
-        this.drivers.set(playerId, new DelayedAIDriver(playerId, () => DEFAULT_AI_DECISION_DELAY_MS, this.session));
+        this.drivers.set(playerId, new DelayedAIDriver(playerId, () => DEFAULT_AI_DECISION_DELAY_MS, this.session, this.contentCatalog));
       }
       console.log(`[GameHost] Player ${playerId} 逃跑，AI接替`);
     }

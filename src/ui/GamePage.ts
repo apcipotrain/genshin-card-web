@@ -8,7 +8,9 @@ import {
   GameEvent, Card, IPlayerDriver, EquipmentType, GenderType,
   ZoneSelection, SuitType, MagicTimeType, ElementType, Faction, CARD_SUITS, type CardSuit, type PlayTargetPlan
 } from '../core/types';
-import { getRoleChineseName, getWeaponRange } from '../core/Player';
+import { getRoleChineseName, getWeaponRange, getResponseCards, getPlayPhaseHint, canPlayCardInUI, getManualSkillCardSelection, getEquipmentSkillPlayChoice, getMetaphorCardNames, getSharedHandPartner, useSharedHandCard } from '../core/Player';
+import { bindRuleCatalog } from '../core/rules/RuleRuntime';
+import { getEquipmentSkillActions, getVentiFreeChoices, getCompositeSkillSelection } from '../core/Player';
 import { getCardDetail, isSlash, getCardColor, getMagicSubType, ColorType } from '../core/Card';
 import { socketManager } from '../network/SocketManager';
 import { ChatPanel } from './ChatPanel';
@@ -27,8 +29,8 @@ import { EquipEffectManager } from '../core/EquipEffectManager';
 import { GameFlowController } from '../core/GameFlowController';
 import { DelayedAIDriver } from '../ai/DelayedAIDriver';
 import { SkillManager } from '../core/skills/SkillManager';
-import { HeroData, ALL_HEROES, getGods, getNonGods, getHeroById } from '../data/heroes';
-import { PVELevel, getLevelById, getCandidatePool, pickAIAllyHeroes, getChapterForLevel, savePVEStar, getPVEStarRecords } from '../data/PVELevels';
+import { HeroData, ALL_HEROES, getGods, getNonGods, getHeroById, getContentCatalog, installContentCatalog, loadContentCatalog, validateContentCatalog, type ContentCatalog } from '../data/heroes';
+import { PVELevel, getLevelById, getCandidatePool, pickAIAllyHeroes, getChapterForLevel, isChapterUnlocked, savePVEStar, getPVEStarRecords } from '../data/PVELevels';
 import { VoiceManager, VOICE_PLAY_EVENT, VoicePlayEventDetail } from '../audio/VoiceManager';
 import { getPVEBattleBackgrounds, PVP_BACKGROUNDS, toCssImage } from './BackgroundAssets';
 // ======================== 常量 ========================
@@ -203,8 +205,7 @@ export class HumanWebUIDriver {
       this.gamePage.clearHighlights();
       this.gamePage.highlightPlayableCards(state, ctx);
       // 兹白：显示当前第几张牌
-      const zibaiHint = state.heroId === 'zibai' && ctx.cardsPlayedThisPhase !== undefined
-        ? ` (第${ctx.cardsPlayedThisPhase + 1}张)` : '';
+      const zibaiHint = getPlayPhaseHint(state, ctx);
       this.gamePage.showPrompt(`出牌阶段 - 点击手牌出牌，或点"结束出牌"${zibaiHint}`);
     });
   }
@@ -226,34 +227,7 @@ export class HumanWebUIDriver {
       // 先清理之前可能残留的交互状态
       this.gamePage.clearHighlights();
       this.gamePage.hidePrompt();
-      let validCards: Card[];
-      if (cardName.startsWith('花色:')) {
-        const parts = cardName.split(':');
-        const suit = parts[2] || parts[1]; // 格式: 花色:♥:Heart
-        validCards = state.handCards.filter(c => c.suit === suit);
-      } else if (cardName === '杀') {
-        validCards = state.handCards.filter(c => isSlash(c));
-        // 妮露-水月：红色牌可当杀
-        const nilouStance = (ctx as any).nilouStance;
-        if (state.heroId === 'nilou' && nilouStance === '水月') {
-          const redCards = state.handCards.filter(c =>
-            (c.suit === 'Heart' || c.suit === 'Diamond') && !validCards.some(v => v.id === c.id)
-          );
-          validCards.push(...redCards);
-        }
-      } else if (cardName === '闪') {
-        validCards = state.handCards.filter(c => c.name === '闪');
-        // 妮露-水环：黑色牌可当闪
-        const nilouStance = (ctx as any).nilouStance;
-        if (state.heroId === 'nilou' && nilouStance === '水环') {
-          const blackCards = state.handCards.filter(c =>
-            (c.suit === 'Spade' || c.suit === 'Club') && !validCards.some(v => v.id === c.id)
-          );
-          validCards.push(...blackCards);
-        }
-      } else {
-        validCards = state.handCards.filter(c => c.name === cardName);
-      }
+      const validCards = getResponseCards(state, cardName, ctx);
       this.gamePage.clearHighlights();
       const dyingPlayer = ctx?.players?.find(player => player.id === ctx.dyingPlayerId);
       let hint = `需响应【${cardName}】`;
@@ -485,6 +459,11 @@ export class HumanWebUIDriver {
 // ======================== GamePage 主类 ========================
 export class GamePage {
   public session = new GameSession();
+  private contentCatalog: ContentCatalog | null = null;
+
+  private getMatchHeroById(heroId: string): HeroData | undefined {
+    return getHeroById(heroId, this.contentCatalog ?? undefined);
+  }
   private chatPanel: ChatPanel | null = null;
   private battlePresentation: BattlePresentation | null = null;
   private pendingDiscardAnimations = new Map<number, ReturnType<typeof setTimeout>>();
@@ -569,7 +548,7 @@ export class GamePage {
   private gameStarted = false;
   private bgmAudio: HTMLAudioElement | null = null;
 
-  
+
   private bgmVolume = cacheGet('bgmVolume', 30) / 100;
   /** 对局内背景轮换状态：PVE 使用旧版地区编号图池，PVP 使用 pvp1-10。 */
   private currentBattlefieldBackground = '';
@@ -1031,7 +1010,7 @@ export class GamePage {
       this.bgmAudio.loop = false;
       this.bgmAudio.volume = this.bgmVolume;
       this.bgmAudio.muted = !this.isBgmOn;
-      
+
       this.bgmAudio.addEventListener('ended', () => {
         const elapsed = Date.now() - startTime;
         if (elapsed < 5 * 60 * 1000) {
@@ -1042,7 +1021,7 @@ export class GamePage {
           this.startBattleBGM();
         }
       }, { once: true });
-      
+
       this.bgmAudio.play().catch(() => {});
     } catch (e) {}
   }
@@ -1108,11 +1087,12 @@ export class GamePage {
     // 先清理上一局残留状态（防止旧 PVP 监听器泄露到新对局）
     this.cleanupGame();
     this.session = new GameSession();
+    this.contentCatalog = getContentCatalog();
     this.battlePresentation = new BattlePresentation(this.gameMainEl, this.battlefieldEl, this.session,
       playerId => {
         const player = this.players.find(p => p.id === playerId);
         if (!player) return undefined;
-        const hero = getHeroById(player.heroId);
+        const hero = this.getMatchHeroById(player.heroId);
         return { name: player.name, imageSrc: `Resources/Characters/${player.name}.png`, element: hero?.element };
       },
       playerId => this.getSeatElement(playerId) as HTMLElement | null);
@@ -1136,14 +1116,6 @@ export class GamePage {
     this.pveLevel = null;
     this.pvePickedHeroes = [];
     this.pvePickIndex = 0;
-    if (this.mode === 'pve' && this.levelId > 0) {
-      this.pveLevel = getLevelById(this.levelId) || null;
-      if (!this.pveLevel) {
-        console.error(`[PVE] 未找到关卡 ID=${this.levelId}`);
-        router.navigate('chapters');
-        return;
-      }
-    }
 
     this.el.querySelector('#top-row')!.innerHTML = '';
     this.el.querySelector('#left-col')!.innerHTML = '';
@@ -1162,7 +1134,7 @@ export class GamePage {
     if (this.mode === 'pvp') {
       this.startWallpaperCycle(PVP_BACKGROUNDS);
     } else {
-      const chapter = getChapterForLevel(this.levelId);
+      const chapter = getChapterForLevel(this.levelId, this.contentCatalog ?? undefined);
       this.startWallpaperCycle(getPVEBattleBackgrounds(chapter?.region || '蒙德'));
     }
 
@@ -1173,7 +1145,45 @@ export class GamePage {
       this.showPVPHeroSelect(state);
     } else {
       // PVE 本地模式：客户端驱动游戏
+      void this.loadPVEContent(this.session);
+    }
+  }
+
+  private async loadPVEContent(session: GameSession): Promise<void> {
+    this.heroSelectEl.hidden = false;
+    this.heroSelectEl.replaceChildren();
+    const panel = document.createElement('section');
+    panel.className = 'hero-select-panel';
+    const message = document.createElement('p');
+    message.textContent = '正在载入本局角色与关卡资料…';
+    panel.append(message);
+    this.heroSelectEl.append(panel);
+    try {
+      const catalog = await loadContentCatalog();
+      if (this.session !== session || !session.active) return;
+      this.contentCatalog = installContentCatalog(catalog);
+      const chapter = getChapterForLevel(this.levelId, catalog);
+      this.pveLevel = getLevelById(this.levelId, catalog) ?? null;
+      if (!chapter || !this.pveLevel || (this.chapterId && this.chapterId !== chapter.id)
+          || !isChapterUnlocked(chapter, socketManager.account?.level ?? 1, catalog)) {
+        message.textContent = '该关卡尚未解锁或已更新，请返回章节重新选择。';
+        const back = document.createElement('button');
+        back.type = 'button';
+        back.textContent = '返回章节';
+        back.addEventListener('click', () => router.navigate('chapters'), { once: true });
+        panel.append(back);
+        return;
+      }
+      this.chapterId = chapter.id;
       this.showPVEHeroSelect();
+    } catch {
+      if (this.session !== session || !session.active) return;
+      message.textContent = '角色与关卡资料暂时无法加载，请稍后重试。';
+      const retry = document.createElement('button');
+      retry.type = 'button';
+      retry.textContent = '重新加载';
+      retry.addEventListener('click', () => { void this.loadPVEContent(session); }, { once: true });
+      panel.append(retry);
     }
   }
 
@@ -1237,12 +1247,12 @@ export class GamePage {
     timeoutSec: number,
   ): void {
     this.stopPVPHeroSelectTimer();
-    const candidates = candidateIds.map(getHeroById).filter((hero): hero is HeroData => hero !== undefined);
+    const candidates = candidateIds.map(id => this.getMatchHeroById(id)).filter((hero): hero is HeroData => hero !== undefined);
     if (candidates.length === 0) {
       this.renderPVPSelectionStatus('等待候选武将', '候选武将由房间分配。');
       return;
     }
-    const monarch = monarchData?.heroId ? getHeroById(monarchData.heroId) : undefined;
+    const monarch = monarchData?.heroId ? this.getMatchHeroById(monarchData.heroId) : undefined;
     const monarchName = monarch?.name || monarchData?.heroName;
     const showGroups = isMonarch && candidates.length === 6;
     const groups = showGroups
@@ -1316,6 +1326,11 @@ export class GamePage {
 
   /** 初始化PVP联机模式的Socket.IO事件监听 */
   private initPVPOnline(): void {
+    this.pvpUnsubs.push(socketManager.on('__content_error', () => {
+      if (this.pvpRequestId) this.closePVPInteraction(this.pvpRequestId);
+      this.finishBattle();
+      this.showPrompt('本局角色资料版本不兼容，请返回房间重新进入。');
+    }));
     console.log('[DEBUG:select] initPVPOnline: 注册game_start/prompt等handler');
     const connection = this.el.querySelector<HTMLElement>('#pvp-board-connection')!;
     const showConnection = (text: string, state: 'online' | 'offline' | 'returned') => {
@@ -1345,15 +1360,25 @@ export class GamePage {
 
   /** PVP 游戏开始：初始化玩家数据和UI */
   private handlePVPGameStart(data: any): void {
+    try {
+      const catalog = validateContentCatalog(data.contentCatalog);
+      if (catalog.version !== data.contentVersion) throw new Error('对局角色配置版本不匹配');
+      this.contentCatalog = installContentCatalog(catalog);
+    } catch {
+      this.showPrompt('本局角色资料无法加载，请返回房间后重试。');
+      return;
+    }
     this.stopPVPHeroSelectTimer();
     this.closeSeatRolePicker();
     this.seatRoleMarks.clear();
     this.pvpMyPlayerId = data.yourPlayerId;
+    this.isGameOver = false;
     this.humanPlayerIdx = data.yourPlayerId; // 复用 humanPlayerIdx 用于渲染一致性
     this.gameStarted = true;
 
     // 将服务器的玩家数据映射为本地 PlayerState
     this.players = data.players.map((p: any) => this.mapServerPlayerToLocal(p));
+    bindRuleCatalog(this.players, this.contentCatalog!);
 
     // 创建 HumanWebUIDriver（PVP 模式下仅用于UI交互，不驱动本地游戏循环）
     this.humanDriver = new HumanWebUIDriver(this.pvpMyPlayerId, this);
@@ -1366,7 +1391,7 @@ export class GamePage {
     const driversMap = new Map<number, IPlayerDriver>();
     driversMap.set(this.pvpMyPlayerId, this.humanDriver as any as IPlayerDriver);
     const damageSystem = new DamageSystem(this.deck, this.eventBus, driversMap, this.players);
-    this.skillManager = new SkillManager(this.deck, this.eventBus, damageSystem, driversMap, this.players);
+    this.skillManager = new SkillManager(this.deck, this.eventBus, damageSystem, driversMap, this.players, this.contentCatalog);
 
     // 隐藏选将界面
     this.heroSelectEl.hidden = true;
@@ -1474,6 +1499,7 @@ export class GamePage {
     // 更新玩家数据（任何事件都可能携带最新的 players 快照）
     if (data.data?.players) {
       this.players = data.data.players.map((p: any) => this.mapServerPlayerToLocal(p));
+      bindRuleCatalog(this.players, this.contentCatalog ?? getContentCatalog());
     }
 
     // 更新牌堆数量（PVP 模式下从服务端事件中获取）
@@ -1968,16 +1994,17 @@ export class GamePage {
     const level = this.pveLevel!;
     const isMain = this.pvePickIndex === 0;
     const stepLabel = isMain ? '主将' : `副将${this.pvePickIndex}`;
-    const pool = getCandidatePool(level, this.pvePickedHeroes);
+    const pool = getCandidatePool(level, this.pvePickedHeroes, this.contentCatalog ?? undefined);
     const pickedInfo = this.pvePickedHeroes.map((hid, i) => {
-      const h = getHeroById(hid); return h ? `<span style="color:gold;">${i===0?'👑':'⚔️'}${h.name}</span>` : hid;
+      const h = this.getMatchHeroById(hid); return h ? `<span style="color:gold;">${i===0?'👑':'⚔️'}${h.name}</span>` : hid;
     }).join('、') || '无';
-    const candidates = pool.map(id => getHeroById(id)).filter(Boolean) as HeroData[];
+    const candidates = pool.map(id => this.getMatchHeroById(id)).filter(Boolean) as HeroData[];
     this.heroSelectEl.innerHTML = `<div class="hero-select-panel">
-      <h2>⚔️ ${level.name}</h2>
+      <h2>⚔️ ${escapeSeatText(level.name)}</h2>
+      ${level.description ? `<p>${escapeSeatText(level.description)}</p>` : ''}
       <p style="text-align:center;color:var(--text-secondary);">选择${stepLabel} · 我方${level.allyCount}人 vs 敌方${level.enemyCount}人</p>
       <p style="text-align:center;color:var(--accent-green);font-size:13px;">已选：${pickedInfo}</p>
-      <p style="text-align:center;color:#ff9800;font-size:12px;">禁选：${level.bannedHeroes.map(id=>getHeroById(id)?.name||id).join('、')}</p>
+      <p style="text-align:center;color:#ff9800;font-size:12px;">禁选：${level.bannedHeroes.map(id=>this.getMatchHeroById(id)?.name||id).join('、')}</p>
       <div class="hero-select-subtitle">${isMain?'选择主将':`选择副将${this.pvePickIndex}（${this.pvePickIndex+1}/${level.allyCount}）`}</div>
       <div class="hero-cards-row" id="pve-candidates"></div>
       <div class="hero-select-hint">点击武将卡牌进行选择（共${candidates.length}位可选）</div></div>`;
@@ -2002,19 +2029,19 @@ export class GamePage {
     const players: PlayerState[] = [];
     let pid = 0;
     for (let i = 0; i < allyHeroIds.length; i++) {
-      const h = getHeroById(allyHeroIds[i])!;
+      const h = this.getMatchHeroById(allyHeroIds[i])!;
       players.push(this.makePVEPlayer(pid++, h, i===0?'你':`副将${i}`, Faction.Ally));
     }
     for (let i = 0; i < enemyHeroIds.length; i++) {
-      const h = getHeroById(enemyHeroIds[i])!;
+      const h = this.getMatchHeroById(enemyHeroIds[i])!;
       players.push(this.makePVEPlayer(pid++, h, h.name, Faction.Enemy));
     }
     this.players = players;
-    this.heroesPicked = players.map(p => getHeroById(p.heroId)!);
+    this.heroesPicked = players.map(p => this.getMatchHeroById(p.heroId)!);
     this.heroSelectEl.hidden = true;
 
     // PVE：入口使用新地区封面，对局内仍按章节地区轮换旧版编号背景。
-    const chapter = getChapterForLevel(this.levelId);
+    const chapter = getChapterForLevel(this.levelId, this.contentCatalog ?? undefined);
     if (chapter) {
       this.startWallpaperCycle(getPVEBattleBackgrounds(chapter.region));
       const { peacetime, battle } = this.getBgmForRegion(chapter.region);
@@ -2042,10 +2069,10 @@ export class GamePage {
     const godBadge = hero.isGod ? '<span class="hero-god-badge">神</span>' : '';
     const imgSrc = `Resources/Characters/${hero.name}.png`;
     card.innerHTML = `
-      <${block} class="hero-card-img"><img src="${imgSrc}" alt="" onerror="this.parentElement.textContent='${hero.name.charAt(0)}'"></${block}>
-      <${block} class="hero-card-name">${hero.name}${godBadge}</${block}>
-      <${block} class="hero-card-title">${hero.title}</${block}>
-      <${block} class="hero-card-region">${hero.region} · ${hero.element} · ${genderIcon}</${block}>
+      <${block} class="hero-card-img"><img src="${escapeSeatText(imgSrc)}" alt="" data-fallback="${escapeSeatText(hero.name.charAt(0))}" onerror="this.parentElement.textContent=this.dataset.fallback"></${block}>
+      <${block} class="hero-card-name">${escapeSeatText(hero.name)}${godBadge}</${block}>
+      <${block} class="hero-card-title">${escapeSeatText(hero.title)}</${block}>
+      <${block} class="hero-card-region">${escapeSeatText(hero.region)} · ${escapeSeatText(hero.element)} · ${genderIcon}</${block}>
       <${block} class="hero-card-hp">❤️ ${hero.maxHp}血</${block}>
     `;
     return card;
@@ -2066,7 +2093,7 @@ export class GamePage {
     if (!humanIsMonarch && this.aiMonarchHero) {
       excludedIds.add(this.aiMonarchHero.id);
     }
-    const remaining = ALL_HEROES.filter(h => !excludedIds.has(h.id));
+    const remaining = (this.contentCatalog?.heroes ?? ALL_HEROES).filter(h => !excludedIds.has(h.id));
     const shuffledRemaining = [...remaining].sort(() => Math.random() - 0.5);
 
     // 构建8人阵容：主公位置用 aiMonarchHero，人类位置用 humanHeroPicked，其余从池中随机
@@ -2136,6 +2163,7 @@ export class GamePage {
   }
 
   private initGameCore(): void {
+    bindRuleCatalog(this.players, this.contentCatalog ?? getContentCatalog());
     this.eventBus = new EventBus();
     this.deck = new DeckManager(this.eventBus);
     this.deck.init(CARD_DATA);
@@ -2147,7 +2175,7 @@ export class GamePage {
       if (p.id === humanPlayerId) {
         drivers.set(p.id, this.humanDriver as any as IPlayerDriver);
       } else {
-        drivers.set(p.id, new DelayedAIDriver(p.id, getLocalAIDelayMs, this.session) as any as IPlayerDriver);
+        drivers.set(p.id, new DelayedAIDriver(p.id, getLocalAIDelayMs, this.session, this.contentCatalog ?? undefined) as any as IPlayerDriver);
       }
     }
 
@@ -2190,7 +2218,7 @@ export class GamePage {
 
     // 创建技能管理器
     this.skillManager = new SkillManager(
-      this.deck, this.eventBus, damageSystem, drivers, this.players
+      this.deck, this.eventBus, damageSystem, drivers, this.players, this.contentCatalog ?? getContentCatalog()
     );
 
     // 注入 SkillManager 到各子系统
@@ -2429,7 +2457,7 @@ export class GamePage {
       turnOrder = this.pveLevel.turnOrder.map(slot => {
         if (slot === 'main') return this.players[0]?.id;
         if (slot.startsWith('ally')) { const idx = parseInt(slot.replace('ally', ''), 10); return this.players[idx]?.id; }
-        const ep = this.players.find(p => p.heroId === slot); return ep?.id;
+        const ep = this.players.find(p => p.heroId === slot && p.faction === Faction.Enemy); return ep?.id;
       }).filter((id): id is number => id !== undefined && !isNaN(id));
     }
     this.flowController.startGame(this.players[this.humanPlayerIdx].id, turnOrder).then(() => {
@@ -2782,9 +2810,7 @@ export class GamePage {
               this.clearHighlights();
               this.actionBarEl.style.display = 'none';
               // 把契约对象的牌移入自己手牌，直接出牌
-              const [moved] = partner.handCards.splice(cardIdx, 1);
-              state.handCards.push(moved);
-              this.humanDriver?.resolvePlayCard(state.handCards.length - 1);
+              this.humanDriver?.resolvePlayCard(useSharedHandCard(state, partner, cardIdx));
               this.hidePrompt();
             };
           } else {
@@ -2937,46 +2963,11 @@ export class GamePage {
   }
 
   private canPlayCard(card: Card, state: PlayerState, ctx: GameContextSnapshot): boolean {
-    // 魈-降魔：封印花色不可打出（PVE查skillManager，PVP查_sealedSuits）
-    if (this.skillManager?.isSuitSealed?.(card.suit)) return false;
-    if (ctx.sealedSuits?.includes(card.suit)) return false;
-    const pSealed = (state as any)._sealedSuits as Record<string, boolean> | undefined;
-    if (pSealed && pSealed[card.suit]) return false;
-    const plan = ctx.playTargets?.[card.id];
-    if (plan?.playable !== undefined) return plan.playable;
-    if (card.type === 'Equipment') return true;
-    if (card.name === '桃') return state.hp < state.maxHp;
-    if (card.name === '无中生有') return true;
-    if (card.name === '酒') return !state.wineUsedThisTurn && state.nextSlashDamageBonus === 0;
-    const players = ctx?.players ?? [];
-    // 妮露-水月：红色手牌可以当杀
-    if (this.skillManager?.getNilouStanceConvert?.(state, card) === '杀') {
-      if (state.slashUsedCount >= 1 && state.equipZone[EquipmentType.Weapon]?.name !== '诸葛连弩') return false;
-      const enemies = players.filter(p => !p.isDead && p.id !== state.id);
-      return enemies.some(e => getWeaponRange(state) >= getDistance(state, e, players));
-    }
-    if (isSlash(card)) {
-      if (state.slashUsedCount >= 1 && state.equipZone[EquipmentType.Weapon]?.name !== '诸葛连弩') return false;
-      const enemies = players.filter(p => !p.isDead && p.id !== state.id);
-      return enemies.some(e => getWeaponRange(state) >= getDistance(state, e, players));
-    }
-    // 借刀杀人：必须存在持有武器的角色才能打出
-    if (card.name === '借刀杀人') {
-      const weaponHolders = players.filter(p =>
-        !p.isDead && p.equipZone[EquipmentType.Weapon] !== null
-      );
-      return weaponHolders.length > 0;
-    }
-    // 克洛琳德-决斗：高点数手牌当决斗打出
-    if (this.skillManager?.getClorindeDuelConvert?.(state, card)) {
-      return true; // 可以当决斗打出
-    }
-    // 默认：锦囊都可以尝试打出
-    return card.type === 'Magic';
+    return canPlayCardInUI(card, state, ctx, this.skillManager);
   }
 
   /** 妮露-水月/水环：点击技能后高亮对应颜色的手牌（当杀/闪使用） */
-  private highlightNilouConvertCards(state: PlayerState, color: 'red' | 'black'): void {
+  private highlightRuleCards(state: PlayerState, selection: { indices: number[]; hint: string }): void {
     const responding = this.humanDriver.getResolveKey('response');
     const ctx = this.selectedCardCtx;
     this.clearHighlights();
@@ -2985,10 +2976,7 @@ export class GamePage {
     cards.forEach((el, i) => {
       const card = state.handCards[i];
       if (!card) return;
-      const isRed = card.suit === SuitType.Heart || card.suit === SuitType.Diamond;
-      const isBlack = card.suit === SuitType.Spade || card.suit === SuitType.Club;
-      const matches = (color === 'red' && isRed) || (color === 'black' && isBlack);
-      if (matches) {
+      if (selection.indices.includes(i)) {
         el.classList.add('playable');
         hasPlayable = true;
         (el as HTMLElement).onclick = (e) => {
@@ -3012,8 +3000,7 @@ export class GamePage {
         el.classList.add('dimmed');
       }
     });
-    const hint = color === 'red' ? '选择红色手牌当【杀】使用' : '选择黑色手牌当【闪】使用';
-    this.showPrompt(`【${color === 'red' ? '水月' : '水环'}】${hint}` + (hasPlayable ? '' : '（无可用的牌）'));
+    this.showPrompt(selection.hint + (hasPlayable ? '' : '（无可用的牌）'));
   }
 
   /** 高亮可供选择的卡牌（如青龙刀选择追击杀） */
@@ -3230,8 +3217,8 @@ export class GamePage {
       this.hideResponseButtons();
       this.cancelGlobalHandler();
       if (source === 'partner' && partner && cardIdx >= 0 && cardIdx < partner.handCards.length) {
-        const [used] = partner.handCards.splice(cardIdx, 1);
-        this.humanDriver.resolveResponse(used);
+        const movedIndex = useSharedHandCard(me, partner, cardIdx);
+        this.humanDriver.resolveResponse(me.handCards[movedIndex]);
       } else {
         this.humanDriver.resolveResponse(me.handCards[cardIdx]);
       }
@@ -3432,51 +3419,7 @@ export class GamePage {
   }
 
   /** 玛薇卡-圣火：高亮普通杀让用户选择转化 */
-  highlightHolyFireCards(player: PlayerState): void {
-    this.clearHighlights();
-    this.renderHandCards();
-    const normalSlashIndices: number[] = [];
-    player.handCards.forEach((c, i) => {
-      if (isSlash(c) && (!c.element || c.element === ElementType.None)) {
-        normalSlashIndices.push(i);
-      }
-    });
-    if (normalSlashIndices.length === 0) return;
 
-    const cards = this.handCardsEl.querySelectorAll('.game-card');
-    cards.forEach((el) => {
-      const cardEl = el as HTMLElement;
-      const cardIdx = parseInt(cardEl.dataset.cardIndex || '-1');
-      if (normalSlashIndices.includes(cardIdx)) {
-        el.classList.add('playable');
-        cardEl.onclick = (e) => {
-          e.stopPropagation();
-          this.clearHighlights();
-          // 将选中的杀转为火杀
-          const card = player.handCards[cardIdx];
-          card.element = ElementType.Pyro;
-          this.addLog(`${player.name} 发动【圣火】，将 ${getCardDetail(card)} 转为【火杀】！`);
-          this.renderBattlefield();
-          this.renderHandCards();
-          this.renderSkills();
-          // 标记技能已使用
-          (this.skillManager as any)?.getData?.(player.id)?.holyFireUsedThisTurn && ((this.skillManager as any).getData(player.id).holyFireUsedThisTurn = true);
-          const ctx = {
-            players: this.players,
-            roundCount: this.flowController?.roundCount || 0,
-            currentTurn: this.flowController?.currentTurnInRound || 0,
-            currentPlayerId: player.id,
-            gameOverWinner: null,
-            drawPileCount: this.deck?.drawPileCount || 0,
-            discardPileCount: this.deck?.discardPile?.length || 0,
-          };
-          this.highlightPlayableCards(player, ctx);
-        };
-      } else {
-        el.classList.add('dimmed');
-      }
-    });
-  }
 
   clearHighlights(): void {
     this.clearTargetBeams();
@@ -3565,11 +3508,7 @@ export class GamePage {
 
   /** 纳西妲-比喻：选择一张非延时锦囊牌 */
   showMetaphorPrompt(resolve: (cardName: string | null) => void): void {
-    const nonDelayedMagicCards = [
-      '南蛮入侵', '万箭齐发', '桃园结义', '五谷丰登',
-      '无中生有', '过河拆桥', '顺手牵羊', '决斗',
-      '火攻', '借刀杀人', '铁索连环'
-    ];
+    const nonDelayedMagicCards = getMetaphorCardNames();
     const overlay = document.createElement('div');
     overlay.className = 'game-modal-overlay';
     overlay.id = 'metaphor-overlay';
@@ -3625,20 +3564,20 @@ export class GamePage {
   showVentiFreePrompt(state: PlayerState, resolve: (v: number) => void): void {
     const overlay = document.createElement('div');
     overlay.className = 'game-modal-overlay';
+    const configuration = getVentiFreeChoices(state);
     const currentHp = state.maxHp;
-    let selected = currentHp;
-    // 生成 1-7 的选项按钮
-    const buttons = [1, 2, 3, 4, 5, 6, 7].map(n => {
-      const active = n === currentHp ? 'btn-gold' : 'btn-ghost';
-      return `<button class="btn ${active} btn-sm venti-hp-opt" data-val="${n}">${n}血上限 → ${8 - n}手牌上限</button>`;
+    let selected = configuration.current;
+    const buttons = configuration.choices.map(choice => {
+      const active = choice.value === currentHp ? 'btn-gold' : 'btn-ghost';
+      return `<button class="btn ${active} btn-sm venti-hp-opt" data-val="${choice.value}">${escapeSeatText(choice.label)}</button>`;
     }).join('');
     overlay.innerHTML = `
       <div class="game-modal" style="max-width:480px;">
-        <h3>【自由】调整体力上限</h3>
-        <p style="color:#aaa;font-size:13px;margin:8px 0;">体力上限与手牌上限之和恒为8</p>
+        <h3>${escapeSeatText(configuration.title)}</h3>
+        <p style="color:#aaa;font-size:13px;margin:8px 0;">${escapeSeatText(configuration.description)}</p>
         <div class="venti-hp-grid">${buttons}</div>
         <div style="text-align:center;margin-top:12px;display:flex;gap:12px;justify-content:center;">
-          <button class="btn btn-gold btn-sm" id="venti-confirm">确认（${selected}血上限 / ${8 - selected}手牌上限）</button>
+          <button class="btn btn-gold btn-sm" id="venti-confirm">${escapeSeatText(selected.confirmLabel)}</button>
           <button class="btn btn-ghost btn-sm" id="venti-cancel">取消</button>
         </div>
       </div>
@@ -3646,15 +3585,16 @@ export class GamePage {
     const confirmBtn = overlay.querySelector('#venti-confirm')! as HTMLElement;
     overlay.querySelectorAll('.venti-hp-opt').forEach(btn => {
       btn.addEventListener('click', () => {
-        const val = parseInt((btn as HTMLElement).dataset.val || '5');
-        selected = val;
-        confirmBtn.textContent = `确认（${selected}血上限 / ${8 - selected}手牌上限）`;
+        const option = configuration.choices.find(choice => choice.value === Number((btn as HTMLElement).dataset.val));
+        if (!option) return;
+        selected = option;
+        confirmBtn.textContent = selected.confirmLabel;
         overlay.querySelectorAll('.venti-hp-opt').forEach(b => {
-          b.className = `btn btn-sm venti-hp-opt ${parseInt((b as HTMLElement).dataset.val || '5') === selected ? 'btn-gold' : 'btn-ghost'}`;
+          b.className = `btn btn-sm venti-hp-opt ${Number((b as HTMLElement).dataset.val) === selected.value ? 'btn-gold' : 'btn-ghost'}`;
         });
       });
     });
-    confirmBtn.addEventListener('click', () => { if (!this.closeTableInteraction(overlay)) return; resolve(selected); });
+    confirmBtn.addEventListener('click', () => { if (!this.closeTableInteraction(overlay)) return; resolve(selected.value); });
     overlay.querySelector('#venti-cancel')!.addEventListener('click', () => { if (!this.closeTableInteraction(overlay)) return; resolve(currentHp); });
     this.mountTableInteraction(overlay);
   }
@@ -3710,6 +3650,7 @@ export class GamePage {
     overlay.className = 'game-modal-overlay';
     overlay.style.pointerEvents = 'auto';
     const selected = new Set<number>();
+    const configuration = getCompositeSkillSelection();
 
     const refreshCards = () => {
       const cardHtml = state.handCards.map((c, idx) => {
@@ -3727,8 +3668,8 @@ export class GamePage {
       }).join('');
 
       const confirm = overlay.querySelector<HTMLButtonElement>('#zhanba-confirm')!;
-      confirm.disabled = selected.size !== 2;
-      confirm.textContent = `选择目标（${selected.size}/2）`;
+      confirm.disabled = selected.size !== configuration.count;
+      confirm.textContent = `选择目标（${selected.size}/${configuration.count}）`;
       overlay.querySelector('.zhanba-card-list')!.innerHTML = cardHtml;
       overlay.querySelectorAll('.zhanba-card-btn').forEach(btn => {
         btn.addEventListener('click', (e) => {
@@ -3736,7 +3677,7 @@ export class GamePage {
           const idx = parseInt((btn as HTMLElement).dataset.idx || '-1');
           if (selected.has(idx)) {
             selected.delete(idx);
-          } else if (selected.size < 2) {
+          } else if (selected.size < configuration.count) {
             selected.add(idx);
           }
           refreshCards();
@@ -3746,11 +3687,11 @@ export class GamePage {
 
     overlay.innerHTML = `
       <div class="game-modal" style="max-width:500px;max-height:70vh;overflow-y:auto;pointer-events:auto;">
-        <h3>⚔ 丈八蛇矛 - 选择两张手牌合成【杀】</h3>
-        <p style="font-size:12px;color:#aaa;">同色合成为对应花色【杀】，异色合成为无色【杀】</p>
+        <h3>${escapeSeatText(configuration.title)}</h3>
+        <p style="font-size:12px;color:#aaa;">${escapeSeatText(configuration.description)}</p>
         <div class="target-list zhanba-card-list" style="pointer-events:auto;"></div>
         <div style="text-align:center;margin-top:12px;display:flex;gap:8px;justify-content:center;">
-          <button class="btn btn-primary btn-sm" id="zhanba-confirm" style="pointer-events:auto;" disabled>选择目标 (需选2张)</button>
+          <button class="btn btn-primary btn-sm" id="zhanba-confirm" style="pointer-events:auto;" disabled>选择目标 (需选${configuration.count}张)</button>
           <button class="btn btn-ghost btn-sm" id="zhanba-cancel" style="pointer-events:auto;">取消</button>
         </div>
       </div>
@@ -3760,10 +3701,10 @@ export class GamePage {
     refreshCards();
     overlay.querySelector('#zhanba-confirm')!.addEventListener('click', (e) => {
       e.stopPropagation(); e.preventDefault();
-      if (selected.size !== 2) return;
+      if (selected.size !== configuration.count) return;
       const arr = Array.from(selected);
       if (!this.closeTableInteraction(overlay)) return;
-      resolve([arr[0], arr[1]]);
+      resolve(arr as [number, number]);
     });
 
     overlay.querySelector('#zhanba-cancel')!.addEventListener('click', (e) => {
@@ -4081,7 +4022,7 @@ export class GamePage {
 
   /** 展示当前角色、公开状态与技能。 */
   showHeroInfoPopup(player: PlayerState, section?: string): void {
-    const hero = getHeroById(player.heroId);
+    const hero = this.getMatchHeroById(player.heroId);
     if (!hero || !this.session.active) return;
     this.closeSeatRolePicker();
     this.closeHeroInfoPopup();
@@ -4460,7 +4401,7 @@ export class GamePage {
 
   private renderSeatCard(player: PlayerState): string {
     const isHuman = player.id === this.getHumanPlayer()?.id;
-    const hero = getHeroById(player.heroId);
+    const hero = this.getMatchHeroById(player.heroId);
     const name = escapeSeatText(player.name);
     const owner = isHuman ? '你' : escapeSeatText(player.playerName || player.name);
     const hpPercent = player.maxHp > 0 ? Math.min(100, Math.max(0, player.hp / player.maxHp * 100)) : 0;
@@ -4669,7 +4610,6 @@ export class GamePage {
 
   /** 莉奈娅-谶鸟：在手牌区最右边显示牌堆顶牌（仅可见，不可打出） */
   private appendLyneyaTopCard(parent: HTMLElement, me: PlayerState): void {
-    if (me.heroId !== 'lyneya') return;
     // 优先使用 GamePage 的 skillManager，如果没有则尝试 flowController 的
     const sm = this.skillManager || (this.flowController as any)?.skillManager;
     if (!sm) return;
@@ -4752,7 +4692,7 @@ export class GamePage {
     const me = this.getHumanPlayer()!;
     if (!me) return;
 
-    const hero = getHeroById(me.heroId);
+    const hero = this.getMatchHeroById(me.heroId);
     if (!hero || !hero.skills) {
       if (this.skillAreaEl) this.skillAreaEl.innerHTML = '';
       return;
@@ -4771,31 +4711,9 @@ export class GamePage {
     // 通过skillManager获取技能可用性（如果已初始化）
     const sm = this.skillManager || (this.flowController as any)?.skillManager;
     const skillInfos = sm?.getSkills(me, ctx) || hero.skills.map(s => {
-      // PVP模式或无skillManager时，根据hero数据构建技能信息
-      // type从SkillManager的注册反查，fallback中使用hero.skills的name匹配常用类型
-      const knownTypes: Record<string, string> = {
-        '自由': 'active', '高天': 'trigger', '吟游': 'active',
-        '契约': 'trigger', '玉璋': 'passive', '闲游': 'active',
-        '永恒': 'passive', '御决': 'active', '无想': 'trigger',
-        '幻梦': 'trigger', '智慧': 'passive', '比喻': 'active', '囚笼': 'trigger',
-        '歌颂': 'trigger', '罪舞': 'trigger', '独舞': 'active',
-        '战争': 'passive', '圣火': 'active', '领袖': 'trigger',
-        '少女': 'trigger', '月神': 'trigger',
-        '天权': 'active', '回火': 'active', '代理': 'active', '炸鱼': 'active',
-        '知论': 'active', '庇笛': 'active', '狐魅': 'active', '军师': 'active',
-        '佣兵': 'active', '红枫': 'active', '赤鬼': 'active', '工匠': 'active',
-        '祝福': 'active', '超越': 'active', '调停': 'active', '北风': 'active',
-        '远征': 'active', '写信': 'active', '破镜': 'active', '炼金': 'active',
-      };
-      const skillType = knownTypes[s.name] || 'trigger';
       return {
-        id: `${me.heroId}_${s.name}`, name: s.name, description: s.desc,
-        type: skillType,
-        usable: (p: any, c: any) => {
-          // PVP/无SkillManager时：当前是玩家回合且技能是active类型即可用
-          if (skillType === 'active' && c && p.id === c.currentPlayerId) return true;
-          return false;
-        },
+        id: s.handlerKey, name: s.name, description: s.desc, type: s.type,
+        usable: () => false,
       };
     });
 
@@ -4808,23 +4726,17 @@ export class GamePage {
       }
       if (skillInfos.length > 0) {
         // 丈八蛇矛：装备技能入口（移至技能区）
-        const zhanbaWeapon = me.equipZone[EquipmentType.Weapon];
-        if (zhanbaWeapon?.name === '丈八蛇矛' && me.handCards.length >= 2) {
-          skillInfos.push({
-            id: 'equip_zhanba', name: '丈八', description: '将两张手牌当【杀】使用或打出',
-            type: 'active', usable: () => true,
-          } as any);
-        }
+        skillInfos.push(...getEquipmentSkillActions(me));
         this.skillAreaEl.innerHTML = skillInfos.map((si: { id: string; name: string; description: string; type: string; usable: (p: any, c: any) => boolean }) => {
           const isActive = si.type === 'active';
           const canUse = !this.isGameOver && isActive && this.humanDriver?.getResolveKey('playCard')
-            && (si.id === 'equip_zhanba' || this.availablePlaySkills.some(skill => skill.id === si.id));
+            && (getEquipmentSkillPlayChoice(si.id) !== null || this.availablePlaySkills.some(skill => skill.id === si.id));
           const typeLabel = si.type === 'passive' ? '被动' :
             si.type === 'limited' ? '限定' :
             si.type === 'trigger' ? '触发' : '';
           return `<div class="skill-btn ${isActive ? (canUse ? 'active' : 'dim') : 'dim'}"
-            data-skill-id="${si.id}" title="${si.description}">
-            <span>${si.name}</span>
+            data-skill-id="${escapeSeatText(si.id)}" title="${escapeSeatText(si.description)}">
+            <span>${escapeSeatText(si.name)}</span>
             ${typeLabel ? `<span class="skill-passive-tag">${typeLabel}</span>` : ''}
           </div>`;
         }).join('');
@@ -4857,13 +4769,15 @@ export class GamePage {
     const me = this.getHumanPlayer();
     if (!this.session.active || this.isGameOver || !me || me.isDead
         || this.currentTurnPlayerId !== me.id || !this.humanDriver?.getResolveKey('playCard')) return;
-    if (skillId === 'nilou_water_moon' || skillId === 'nilou_water_ring') {
-      this.highlightNilouConvertCards(me, skillId === 'nilou_water_moon' ? 'red' : 'black');
+    const selection = getManualSkillCardSelection(me, skillId);
+    if (selection) {
+      this.highlightRuleCards(me, selection);
       return;
     }
-    if (skillId === 'equip_zhanba') {
+    const equipmentChoice = getEquipmentSkillPlayChoice(skillId);
+    if (equipmentChoice !== null) {
       this.clearHighlights();
-      this.humanDriver.resolvePlayCard(-2);
+      this.humanDriver.resolvePlayCard(equipmentChoice);
       this.hidePrompt();
       this.renderSkills();
       return;

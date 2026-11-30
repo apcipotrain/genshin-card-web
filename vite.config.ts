@@ -12,7 +12,7 @@ export default defineConfig({
         changeOrigin: true,
       },
       '/socket.io': {
-        target: 'http://localhost:3457',
+        target: process.env.GAME_SERVER_URL || 'http://localhost:3457',
         ws: true,
         changeOrigin: true,
       },

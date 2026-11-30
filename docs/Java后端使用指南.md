@@ -1,10 +1,10 @@
 # Java 后端使用指南
 
-> 按当前源码核对：2026-11-24。本文解释账号服务的代码和配置；安装步骤见[使用文档](使用文档.md)，请求字段见[接口文档](接口文档.md)。
+> 按当前源码核对：2026-11-30。本文解释账号、角色技能和关卡内容服务的代码和配置；安装步骤见[使用文档](使用文档.md)，请求字段见[接口文档](接口文档.md)。
 
 ## Java 在本项目中负责什么
 
-项目有三个独立进程：浏览器页面、Node.js 游戏服务和 Java 账号服务。Java 使用 Spring Boot 组织 HTTP 接口、业务处理和数据库访问，负责注册登录、资料、设置、PVE 星级、经验和 PVP 战绩持久化。
+项目有三个独立进程：浏览器页面、Node.js 游戏服务和 Java 账号／内容服务。Java 使用 Spring Boot 组织 HTTP 接口、业务处理和数据库访问，负责注册登录、资料、设置、PVE 星级、经验、PVP 战绩，以及角色、技能、章节和关卡配置的持久化与版本发布。
 
 ```text
 网页 src/ ── Socket.IO ──> server/index.ts
@@ -24,6 +24,7 @@ AccountController → AccountService → AccountRepository → H2
 
 ```powershell
 npm install
+npm run content:import   # 首次使用或旧目录升级，先停止旧 Java 服务
 npm start
 ```
 
@@ -56,12 +57,16 @@ Java 包目录是 `java-backend/src/main/java/com/genshincard/account/`。
 | `AccountService.java` | 密码验证、会话、资料更新、星级与事务结算 | `login`、`profile`、`evictProfileAfterCommit`、`settle` |
 | `AccountRepository.java` | 使用 `JdbcTemplate` 执行参数化 SQL | `findByName`、`createSession`、`findById` |
 | `AccountProfileCache.java` | Redis 公开资料缓存、TTL、失效与故障回源 | `get`、`evict`、三个 Lua 脚本 |
+| `ContentCatalog.java` | 角色、技能、种子与已发布目录的数据结构 | 稳定 ID、`handlerKey`、参数 |
+| `ContentCatalogController.java`、`ContentCatalogService.java` | 公开读取、内部发布、校验和事务 | `latest`、指定版本、发布 |
+| `ContentCatalogRepository.java` | 内容表与版本快照的 JDBC 存储 | 当前版本指针与行锁 |
+| `ContentCatalogImporter.java`、`ContentCatalogCache.java` | 显式导入／正常启动检查、按不可变版本缓存 | 维护命令与正常读取的区别 |
 | `AccountData.java` | 数据库账号对应的 Java `record` | 字段与 `withProfile`、`withExp` |
 | `LevelProgress.java` | 根据累计经验计算等级和本级进度 | `cost`、`of` |
 | `LegacyAccountImporter.java` | 启动时单向导入旧 JSON 账号 | `run`、`importRows` |
 | `ApiException.java`、`ApiErrorHandler.java` | 将业务错误、参数错误和系统异常转为 JSON 响应 | HTTP 状态码与 `reason` |
 
-另有两个资源文件：`src/main/resources/application.properties` 管配置，`schema.sql` 建表。`src/test/java/` 放测试；`target/` 是 Maven 生成的产物，不是需要阅读的业务源码。
+资源目录中，`application.properties` 管配置，`schema.sql` 创建账号表，`content-schema.sql` 创建内容和规则程序表。完整离线数据位于项目根目录 `content/bootstrap/catalog.json`，不打进生产 jar，仅供显式维护命令和测试读取。`src/test/java/` 放测试；`target/` 是 Maven 产物。
 
 ## 用登录功能串起各层
 
@@ -78,7 +83,7 @@ Java 包目录是 `java-backend/src/main/java/com/genshincard/account/`。
 
 ## 数据库与认证
 
-默认使用 H2 文件数据库，脚本从 `java-backend/` 目录运行 Java，因此默认文件位于 `java-backend/data/`。启动时执行 `schema.sql`，无需单独安装数据库；当前没有 MySQL 或 ORM 实体映射。
+默认使用 H2 文件数据库，脚本从 `java-backend/` 目录运行 Java，因此默认文件位于 `java-backend/data/`。启动时执行 `schema.sql` 与 `content-schema.sql`，无需单独安装数据库；当前没有 MySQL 或 ORM 实体映射。
 
 | 表 | 保存内容 |
 |---|---|
@@ -102,7 +107,7 @@ PVE 仍由浏览器模拟后上报星级和奖励，服务器目前验证数据�
 
 ## Redis 资料缓存
 
-Redis 在这里保存可以从数据库重新生成的资料副本。H2 仍是持久化来源，会话、密码校验、经验结算和结算去重仍由数据库处理。本轮只接入 `GET /api/account` 的资料读取，没有将房间、回合、排行榜或登录认证迁到 Redis。
+Redis 在这里保存可以从数据库重新生成的资料副本。H2 仍是持久化来源，会话、密码校验、经验结算和结算去重仍由数据库处理。本节介绍 `GET /api/account` 的资料读取；角色目录另按不可变版本缓存，见下文。房间、回合、排行榜和登录认证没有迁到 Redis。
 
 ### 先运行起来
 
@@ -173,6 +178,78 @@ docker compose exec redis redis-cli TTL 'gc:account-profile:v1:{abc}:data'
 
 原理参考：[Redis Cache Aside](https://redis.io/docs/latest/develop/use-cases/cache-aside/)、[Spring StringRedisTemplate](https://docs.spring.io/spring-data/redis/reference/api/java/org/springframework/data/redis/core/StringRedisTemplate.html)、[Spring 事务提交回调](https://docs.spring.io/spring-framework/docs/current/javadoc-api/org/springframework/transaction/support/TransactionSynchronization.html#afterCommit())。
 
+## 角色与全部技能入库
+
+角色基础资料、全部技能的说明／绑定／参数，以及实际条件、数值、选牌、费用和结算规则都保存在 H2。`heroes.ts` 和 `SkillCatalog.ts` 只查询数据库快照；原技能、伤害、回合、距离与 AI 模块已改为类型和通用分派，由 `RuleVM` 解释数据库规则程序。完整结构和阅读顺序见 [数据库规则说明](数据库规则说明.md)，角色说明见 [技能手册](技能手册.md)。
+
+同一个目录包含 9 个章节、35 个初始关卡，结构版本为 `schemaVersion: 3`。章节名称、介绍、地区、开放状态、等级／星级门槛，以及关卡敌我人数、敌将、禁选与行动顺序均入库。`src/data/PVELevels.ts` 仅查询加载后的目录并处理星级辅助逻辑。
+
+### 表与首次初始化
+
+| 表 | 作用 |
+|---|---|
+| `content_versions` | 不可变目录的版本号、发布时间与完整 JSON 快照 |
+| `heroes` | 按目录版本保存角色基础资料 |
+| `skills` | 按目录版本保存技能说明、类型、处理器与参数 JSON |
+| `hero_skills` | 按版本关联角色和技能，保留展示顺序 |
+| `pve_chapters` | 按版本保存章节介绍、地区、样式标识、解锁条件与开放状态 |
+| `pve_levels` | 按版本保存关卡 ID、所属章节、名称、说明和敌我人数 |
+| `pve_level_enemy_heroes`、`pve_level_banned_heroes` | 同版本角色引用，分别保存敌将和禁选顺序 |
+| `pve_level_turn_order` | 每关的主将、副将、敌将行动顺序 |
+| `content_head` | 当前已发布目录的版本指针 |
+| `content_rule_programs` | 按内容版本保存规则格式、入口和完整可解释指令；技能别名另存 `skills.aliases_json` |
+
+`npm run content:import` 明确传入外部导入文件并执行事务导入，完成后退出。正常 `npm start` 只校验已发布数据库目录；空库／旧结构会提示先执行维护命令，不读取种子文件。修改离线导入文件不会覆盖已运行数据库，后续修改通过发布接口完成。
+
+显式升级 v1／v2 时保留已发布角色与技能修改，以及 v2 已有关卡配置，加入规则程序和别名，切换到 v3；失败回滚。历史指纹、账号、星级和战绩保留。已是 v3 时重复导入不恢复默认值。
+
+### 游戏怎样读取数据库配置
+
+1. 网页启动先请求 `GET /api/content/catalog`，验证后安装目录，再创建图鉴、章节和登录页面。失败时提供重新加载入口，不使用隐藏的静态降级。
+2. 章节页打开时读取当前目录；PVE 每局进入选将前再次读取，检查关卡所属章节和解锁条件。阵容、禁选、座次、背景与该局 `SkillManager` 使用同一份快照。
+3. PVP 每次开始选将由 Node.js 请求当前目录，选将期间固定该版本；异步请求返回后再次验证成员、准备状态和 AI 数量。
+4. 选将消息及 `game_start` 携带 `contentVersion` 与 `contentCatalog`。浏览器先同步验证安装，再向页面分发，后续 prompt 不会因额外异步拉取而漏接。
+5. `GameHost` 和 `SkillManager` 捕获不可变快照，其他房间读取或发布新版本不会改变正在进行的规则。新发布的内容在后续新局生效。
+
+若浏览器收到与当前规则处理器不兼容的目录，会结束本地交互并阻断后续对局事件，直到收到可验证的新 `game_start`。房间重连通知在选将或对局期间也携带原目录；这只恢复资料版本信息，完整对局控制恢复仍属于待办。
+
+旧版本仍可通过 `GET /api/content/catalog/{version}` 读取。版本是种子结构序列化后的 SHA-256，与 npm 包版本、账号经验等级无关。
+
+### 怎样发布配置
+
+公开目录接口无需登录，发布入口 `POST /internal/content/catalog` 需要内部 `X-Game-Service-Key`。目前没有管理员编辑页面；在本地可信开发终端可以读取目录、修改允许字段、再提交。下面演示将林尼「魔术」猜对回复数值改为 2，并同步修改说明：
+
+```powershell
+# 项目根目录，Java 服务已经启动
+$publishedContent = Invoke-RestMethod 'http://127.0.0.1:8080/api/content/catalog'
+$lyneyContent = $publishedContent.heroes | Where-Object { $_.id -eq 'lyney' }
+$magicContent = $lyneyContent.skills | Where-Object { $_.id -eq 'lyney_magic' }
+$magicContent.parameters.correctHeal = 2
+$magicContent.desc = $magicContent.desc -replace '回复1点体力', '回复2点体力'
+$contentBody = @{ schemaVersion = 3; heroes = $publishedContent.heroes; chapters = $publishedContent.chapters; rules = $publishedContent.rules } | ConvertTo-Json -Depth 100 -Compress
+$contentServiceKey = $env:GAME_SERVICE_KEY
+if (-not $contentServiceKey) { $contentServiceKey = (Get-Content '.cache/game-service-key' -Raw).Trim() }
+Invoke-RestMethod 'http://127.0.0.1:8080/internal/content/catalog' -Method Post `
+  -Headers @{ 'X-Game-Service-Key' = $contentServiceKey } `
+  -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($contentBody))
+```
+
+请求体包含 `schemaVersion`、`heroes`、`chapters` 和 `rules`，版本由后端生成。规则嵌套较深，PowerShell 需 `-Depth 100`。发布对 `content_head` 加行锁，在同一事务内保存内容关系表、规则程序与完整快照，再切换指针。
+
+修改关卡同样先读取当前目录，例如 `$publishedContent.chapters[0].levels[0].description = '新的关卡说明'`，然后提交完整结构。新增关卡使用全局唯一正整数 ID；总关卡数上限为 1000，与账号星级同步容量一致。人数、角色引用、禁选候选容量、完整座次与解锁条件都经过校验。
+
+为保护已有进度，发布不能删除／换序已有章节，也不能删除关卡或更换其所属章节，新章节只能追加。恢复历史配置时也要遵守这些规则；旧版本缺少后来新增内容时，应保留新增内容再恢复目标字段，不能直接切回缺关卡的旧目录。v1／v2 历史目录保留供读取，重新发布需补齐 v3 当前章节与规则程序。
+
+不要直接修改已发布目录的数据行；它们属于不可变版本，读取使用该版本的完整快照。修改应通过发布接口保存完整新版本并切换指针，保证关系表、快照和缓存一致。
+
+角色、技能和参数必须匹配当前提交的数据库程序 `bindings` 声明；程序不再读取静态角色名单校验。林尼两个参数仍受数据库声明的 0～10 范围限制；其他原固定数值也已在数据库指令中。新增机制需要修改数据库规则程序及其声明，单改说明文字不会改变行为。解释器只支持规定的语法和宿主能力，增加新基础指令仍需修改通用程序。
+
+### 目录缓存与故障边界
+
+当前版本指针每次从 SQL 读取，完整目录按版本键 `gc:content-catalog:v1:<version>` 缓存，默认 TTL 1 小时。目录不可变，因此发布新版本后无需删除正在使用的旧版本缓存。Redis 出错会回到 H2，失败后 10 秒内跳过 Redis，警告日志限频 30 秒。Java 数据库／目录服务不可用时，新网页无法完成角色资料加载，新 PVP 选将会被拒绝；已持有快照的进行中对局不依赖逐次查询配置。
+
+生产浏览器和 jar 不打包完整初始化数据。自动化测试通过 `tests/setup-content.ts` 显式安装离线导入包；测试装配不属于正式启动的回退路径。
+
 ## 配置与运行文件
 
 默认值来自 `application.properties` 和启动脚本；设置环境变量后，需要重启对应服务。
@@ -188,6 +265,8 @@ docker compose exec redis redis-cli TTL 'gc:account-profile:v1:{abc}:data'
 | `ACCOUNT_SESSION_TTL` | `PT168H`，Token 有效期 |
 | `ACCOUNT_CACHE_ENABLED` | `true`，是否启用资料缓存；`false` 时完全绕过缓存 |
 | `ACCOUNT_CACHE_TTL` | `PT5M`，正数 ISO-8601 Duration，如 `PT30S` |
+| `CONTENT_CACHE_ENABLED` | `true`，是否缓存已发布角色技能及关卡目录 |
+| `CONTENT_CACHE_TTL` | `PT1H`，不可变目录的缓存时间 |
 | `REDIS_HOST`、`REDIS_PORT` | `127.0.0.1`、`6379` |
 | `REDIS_USERNAME`、`REDIS_PASSWORD` | 默认空；连接有认证的 Redis 时设置 |
 | `REDIS_DATABASE` | `0`，Redis 逻辑数据库编号 |
@@ -212,6 +291,8 @@ Windows 会锁定正在运行的 jar。当前启动器运行独立副本，使 M
 ## 如何验证与继续学习
 
 `npm run backend:test` 的接口测试使用独立的 H2 内存数据库，文件持久化测试使用临时目录。`npm run test:backend:smoke` 则连接已运行的 Java 和游戏服务并创建测试账号，应配合独立测试数据库使用；它不会自动为现有服务切换数据库。
+
+内容目录跨服务验收先运行 `npm run backend:package`，再运行 `npm run test:content:smoke`。后者自动创建隔离 H2 文件和临时服务，验证内容发布、关卡新增、历史快照、选将固定版本、星级保留和重启持久化，无需 Redis，也不会连接正常账号库。
 
 推荐依次阅读并验证：
 

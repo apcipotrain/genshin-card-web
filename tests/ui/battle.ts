@@ -21,10 +21,12 @@ import { DamageSystem } from '../../src/core/DamageSystem';
 import { SkillManager } from '../../src/core/skills/SkillManager';
 import { AIDriver } from '../../src/ai/AIDriver';
 import { CARD_DATA } from '../../src/data/CardData';
-import { getHeroById } from '../../src/data/heroes';
+import { getHeroById, installContentCatalog } from '../../src/data/heroes';
+import fixtureSeed from '../../java-backend/src/main/resources/content-seed.json';
 import { Faction, GamePhase, GenderType, RoleType } from '../../src/core/types';
 import { getLevelById } from '../../src/data/PVELevels';
 
+installContentCatalog({ ...fixtureSeed, version: 'ui-test-seed-v1' });
 let page: any;
 const toolbar = document.createElement('section');
 const toolbarToggle = document.createElement('button');

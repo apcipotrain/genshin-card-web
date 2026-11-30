@@ -10,7 +10,7 @@ export function announceSkill(bus: EventBus, player: PlayerState, skillName: str
     playerId: player.id,
     skillName,
   });
-  VoiceManager.getInstance().playSkillVoice(heroId, skillName, player.id);
+  VoiceManager.getInstance(bus).playSkillVoice(heroId, skillName, player.id);
 }
 
 /** Only call when the physical cards have become public through use or response. */

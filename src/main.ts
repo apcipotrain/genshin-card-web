@@ -28,6 +28,7 @@ import { WaitingPage } from './ui/WaitingPage';
 import { GamePage } from './ui/GamePage';
 import { LoginPage } from './ui/LoginPage';
 import { socketManager } from './network/SocketManager';
+import { installContentCatalog, loadContentCatalog } from './data/heroes';
 
 // ---------- 应用入口 ----------
 class App {
@@ -108,7 +109,7 @@ class App {
 
     console.log('%c原神杀 v2.0%c 已启动', 'font-size:20px;color:#ffd700;', '');
     console.log('模式：PVE闯关 + PVP联机（WebSocket）');
-    console.log('从22位武将中选将，1主/2忠/4反/1内');
+    console.log('角色资料已从后端载入，身份配置：1主/2忠/4反/1内');
   }
 
   private registerPage(
@@ -141,6 +142,32 @@ class App {
   }
 }
 
-// 启动
-const app = new App();
-app.init();
+// Load the published database snapshot before constructing any page or opening PVP sockets.
+// A failed request remains visible and retryable; production never silently uses bundled rules.
+async function bootstrap(): Promise<void> {
+  const root = document.getElementById('app')!;
+  const status = document.createElement('section');
+  status.setAttribute('role', 'status');
+  status.style.cssText = 'min-height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:18px;padding:24px;color:#e8d8b0;background:#182633;text-align:center;box-sizing:border-box;';
+  const message = document.createElement('p');
+  message.textContent = '正在载入角色资料…';
+  status.append(message);
+  root.replaceChildren(status);
+  try {
+    installContentCatalog(await loadContentCatalog());
+  } catch {
+    message.textContent = '角色资料暂时无法加载，请确认游戏服务已启动后重试。';
+    const retry = document.createElement('button');
+    retry.type = 'button';
+    retry.textContent = '重新加载';
+    retry.style.cssText = 'padding:10px 24px;border:1px solid #cfb66d;border-radius:8px;color:#182633;background:#e7d7a6;cursor:pointer;font-size:16px;';
+    retry.addEventListener('click', () => { void bootstrap(); }, { once: true });
+    status.append(retry);
+    return;
+  }
+  root.replaceChildren();
+  const app = new App();
+  app.init();
+}
+
+void bootstrap();

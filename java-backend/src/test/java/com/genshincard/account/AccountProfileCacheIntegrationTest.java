@@ -40,6 +40,7 @@ import static org.mockito.Mockito.verify;
 /** Opt in with -Dredis.integration=true; requires a real Redis at the configured connection. */
 @EnabledIfSystemProperty(named = "redis.integration", matches = "true")
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
+        "app.content-import-file=../content/bootstrap/catalog.json",
         "spring.datasource.url=jdbc:h2:mem:account-redis-tests;DB_CLOSE_DELAY=-1;LOCK_TIMEOUT=10000",
         "app.game-service-key=redis-test-game-service-secret",
         "app.profile-cache.enabled=true",

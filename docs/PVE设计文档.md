@@ -1,6 +1,6 @@
 # PVE 闯关设计
 
-> 按 2026-11-24 的 `src/data/PVELevels.ts`、`GamePage` 与共用规则核心整理。整体架构见 [设计文档](设计文档.md)。
+> 按 2026-11-30 的数据库内容目录、`PVELevels.ts`、`GamePage` 与共用规则核心整理。整体架构见 [设计文档](设计文档.md)。
 
 ## 1. 已制作内容
 
@@ -18,11 +18,13 @@
 | 至冬 | `snezhnaya` | 26 | 未制作 | 0 | — |
 | 深境螺旋 | `spiralabyss` | 31 | 未制作 | 0 | — |
 
-`isChapterUnlocked` 先拒绝 `placeholder` 章节，再检查等级。蒙德无前置星级；后续章节要求前一章累计至少 20 星。当前实现按章节解锁，未要求同章节内严格逐关通关。
+`isChapterUnlocked` 先拒绝 `placeholder` 章节，再检查等级。蒙德无前置星级；后续章节使用数据库中的 `requiredStars`，初始配置为前一章累计至少 20 星。当前实现按章节解锁，未要求同章节内严格逐关通关。
 
 ## 2. 关卡数据及选将
 
-数据集中在 `src/data/PVELevels.ts`。
+完整配置保存在 H2，与角色、技能和规则程序共同构成 `schemaVersion: 3` 的内容目录。`content/bootstrap/catalog.json` 仅供显式初始化／升级命令和离线测试，正常启动不读取；`PVELevels.ts` 只保留目录查询、选将和星级辅助函数。类型定义在 `ContentTypes.ts`。
+
+关系表为 `pve_chapters`（章节）、`pve_levels`（关卡）、`pve_level_enemy_heroes`（敌将）、`pve_level_banned_heroes`（禁选）、`pve_level_turn_order`（行动顺序）。所有记录关联内容版本；敌将和禁选引用同一版本的角色，列表顺序单独保存。
 
 | `PVELevel` 字段 | 含义 |
 |---|---|
@@ -31,13 +33,15 @@
 | `enemyCount`、`enemyHeroes` | 敌方人数和预设武将 ID |
 | `turnOrder` | 行动顺序，包含主将、副将别名及敌方武将 ID |
 | `bannedHeroes` | 我方选将禁选集合 |
-| `description` | 可选关卡描述 |
+| `description` | 关卡描述，允许空字符串 |
 
-章节的 `PVEChapter` 另有 `id`、`name`、`nameEn`、`region`、`cssClass`、`desc`、`requiredLevel`、`levels` 和可选 `placeholder`。
+章节的 `PVEChapter` 另有 `id`、`name`、`nameEn`、`region`、`cssClass`、`desc`、`requiredLevel`、`requiredStars`、`levels` 和必填的 `placeholder`。首次迁移保持原有 35 个关卡 ID、阵容、禁选及行动顺序。
+
+章节页每次打开重新获取已发布目录，读取失败时显示重试。进入关卡选将前再次读取并校验章节归属与解锁条件；选将、敌将创建、座次、背景与技能使用该局捕获的同一份快照。发布新版只影响后续新局，进行中的关卡不会改变。
 
 进入关卡后，`GamePage.showPVEPickStep` 先询问主将，再依次询问副将，直到选满 `allyCount`。每一步调用 `getCandidatePool`，随机展示最多 3 个候选，排除 `bannedHeroes` 和我方已选武将；候选可包含神将。敌方阵容直接由 `enemyHeroes` 创建。
 
-禁选依据显式配置，不是自动排除所有敌方武将。新增关卡应核对禁选列表与敌将是否符合预期，也要避免 `turnOrder` 中用同一个武将 ID 无法唯一定位角色。
+禁选依据显式配置，不是自动排除所有敌方武将。新增关卡应核对禁选列表与敌将是否符合预期；`turnOrder` 中的敌将 ID 只在敌方角色中解析，即使我方选了同一角色也不会串位。
 
 选完阵容后，主将由真人控制，副将和敌将使用 `DelayedAIDriver`。目前 AI 默认每次决策等待 1.6 秒，PVE 会跟随设置中的决策间隔；真人每次出牌、响应和技能询问默认 15 秒。
 
@@ -93,7 +97,7 @@ turnOrder: ['main', 'ally1', 'ally2', 'ningguang', 'jean']
 
 失败不新增通关星级。`savePVEStar` 仅在新星数更高时更新，不会因低星重打降低记录。`getChapterStars` 汇总本章星数，用于进度与解锁判断。
 
-星级先存内存缓存，并写入浏览器 `localStorage` 的 `genshin_card_pve_stars`。连接可用时通过 `save_pve_stars` 同步到 Node.js，再由账号适配器调用 Java 保存；登录同步时按每关最高星数合并。它是本地缓存与账号持久化结合的实现，不是服务端重放验证。
+星级先存内存缓存，并写入浏览器 `localStorage` 的 `genshin_card_pve_stars`。连接可用时通过 `save_pve_stars` 同步到 Node.js，再由账号适配器调用 Java 保存；登录同步时按每关最高星数合并。星级继续以稳定关卡 ID 保存在账号中，与内容目录分开；发布配置和启动升级不会重置记录。它是本地缓存与账号持久化结合的实现，不是服务端重放验证。
 
 PVE 经验由客户端结算路径计算并通过账号事件上报。星级和经验的具体接口见 [接口文档](接口文档.md)；账号存储与事务见 [Java 后端使用指南](Java后端使用指南.md)。
 
@@ -107,10 +111,12 @@ PVE 经验由客户端结算路径计算并通过账号事件上报。星级和�
 
 ## 7. 新增关卡的检查顺序
 
-1. 在所属章节数组中增加唯一 `id`，填写我方人数、敌方阵容、行动顺序和禁选名单。
-2. 保证 `enemyCount === enemyHeroes.length`，总人数在 2～8 范围，`turnOrder` 覆盖并唯一定位每个参战角色。
+1. 读取 `/api/content/catalog`，在所属章节中增加全局唯一正整数 `id`，填写人数、敌将、行动顺序和禁选。提交完整 `{ schemaVersion: 3, heroes, chapters, rules }`；离线文件修改不覆盖运行数据库，示例见 [Java 指南](Java后端使用指南.md#怎样发布配置)。
+2. 保证 `enemyCount === enemyHeroes.length`、双方至少各 1 人、总人数在 2～8 范围，`turnOrder` 覆盖并唯一定位每个参战角色。发布会拒绝未知角色、重复 ID、不完整座次、选将人数不足、无法达到的前置星数和超过 1000 个关卡的目录。
 3. 核对阵容创建后的实际座次、首个行动者和逆时针邻接，特别是敌方先手的关卡。
 4. 测试主副将选将排除、AI 敌友判断、射程、阵亡与胜负、不同阵亡人数的星级。
 5. 核对星级本地保存、登录同步、章节解锁与账号接口，再更新内容数量。
+
+既有章节的 ID 和顺序不能改变，新章节追加到末尾；既有关卡不能删除或更换所属章节。可在原 ID 上调整名称、阵容、禁选和行动顺序，新增内容使用新 ID。恢复历史配置时保留后来新增的内容，避免丢失进度入口。旧版目录通过显式 `npm run content:import` 升级到 v3，保留修改与账号星级；旧版本仍按原哈希读取。
 
 当前未制作章节与后续验证工作统一记录在 [待完成功能](待完成功能.md)，避免在设计文档重复维护一份完成清单。
