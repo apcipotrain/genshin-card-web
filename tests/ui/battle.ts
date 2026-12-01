@@ -22,7 +22,7 @@ import { SkillManager } from '../../src/core/skills/SkillManager';
 import { AIDriver } from '../../src/ai/AIDriver';
 import { CARD_DATA } from '../../src/data/CardData';
 import { getHeroById, installContentCatalog } from '../../src/data/heroes';
-import fixtureSeed from '../../java-backend/src/main/resources/content-seed.json';
+import fixtureSeed from '../../content/bootstrap/catalog.json';
 import { Faction, GamePhase, GenderType, RoleType } from '../../src/core/types';
 import { getLevelById } from '../../src/data/PVELevels';
 
@@ -295,4 +295,9 @@ roster.addEventListener('change', () => {
   page.renderBattlefield();
   status(`PVE ${level.allyCount} 对 ${level.enemyCount}`);
 });
+button('审计·花色', () => { void page.humanDriver.promptSelectOption(page.players[0], '萨满 · 选择花色', ['黑桃', '红桃', '梅花', '方块']).then((value: number) => status(`选择结果：${value}`)); });
+button('审计·技能', () => { void page.humanDriver.promptSelectSkill(page.players[0], [{ name: '白鹭', desc: '手牌不足体力时补牌' }, { name: '霜灭', desc: '决斗伤害添加冰寒' }]).then((value: number) => status(`选择结果：${value}`)); });
+button('审计·多选', () => { void page.humanDriver.promptSelectMultipleCards(page.players[0], '军师 · 选择手牌', () => true).then((value: number[]) => status(`选择结果：${JSON.stringify(value)}`)); });
+button('审计·说服', () => { void page.humanDriver.promptNaviaPersuadeMode(page.players[0]).then((value: number) => status(`选择结果：${value}`)); });
+button('审计·坐骑', () => { void page.humanDriver.promptChoice(page.players[0], ['防御马', '进攻马'], '麟迹 · 选择坐骑').then((value: number) => status(`选择结果：${value}`)); });
 toolbar.append(roster, result); document.body.append(toolbar, toolbarToggle); reset();

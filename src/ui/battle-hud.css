@@ -90,3 +90,9 @@
   background: #fff1df;
   color: #943f31;
 }
+.skill-choice-modal { width: min(540px, 90vw); max-height: 80vh; overflow-y: auto; background: #fdfbf5 !important; }
+.skill-choice-modal > p { font-size: 13px; margin: 12px 0; }
+.skill-choice-list { display: grid; gap: 8px; margin-bottom: 18px; }
+.skill-choice-list .modal-btn { text-align: left; white-space: normal; line-height: 1.6; }
+.skill-choice-list .modal-btn.selected { background: #e2efe8; border-color: #4d8773; box-shadow: inset 3px 0 #4d8773; }
+.skill-choice-list .modal-btn.selected::after { content: '✓ 已选'; float: right; margin-left: 12px; color: #336d58; font-weight: 700; }

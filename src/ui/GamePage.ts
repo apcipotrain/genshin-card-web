@@ -339,6 +339,26 @@ export class HumanWebUIDriver {
   async promptYesNo(title: string): Promise<boolean> {
     return this.waitForInput('yesNo', false, finish => this.gamePage.showYesNoPrompt(title, finish));
   }
+  async promptSelectOption(_state: PlayerState, title: string, options: string[]): Promise<number> {
+    return this.waitForInput('skillChoice', -1, finish =>
+      this.gamePage.showSkillChoicePrompt(title, options, 1, 1, indices => finish(indices[0] ?? -1)));
+  }
+  async promptChoice(state: PlayerState, options: string[], title: string): Promise<number> {
+    return this.promptSelectOption(state, title, options);
+  }
+  async promptSelectSkill(state: PlayerState, skills: { name: string; desc: string }[]): Promise<number> {
+    return this.promptSelectOption(state, '残魂 · 选择获得的技能', skills.map(s => `${s.name}：${s.desc}`));
+  }
+  async promptNaviaPersuadeMode(state: PlayerState): Promise<number> {
+    const index = await this.promptSelectOption(state, '说服 · 选择方式', ['交出一张手牌：目标下回合不能出杀', '获得目标手牌：目标下回合不能成为杀的目标']);
+    return index < 0 ? 0 : index + 1;
+  }
+  async promptSelectMultipleCards(state: PlayerState, title: string, filter: (card: Card) => boolean): Promise<number[]> {
+    const cards = state.handCards.map((card, index) => ({ card, index })).filter(item => filter(item.card));
+    return this.waitForInput<number[]>('skillMultiChoice', [], finish => this.gamePage.showSkillChoicePrompt(
+      title, cards.map(item => getCardDetail(item.card)), 1, cards.length,
+      indices => finish(indices.map(index => cards[index].index))));
+  }
   async promptSuit(cardNumber: number, totalCards: number): Promise<CardSuit | null> {
     return this.waitForInput<CardSuit | null>('chooseSuit', null,
       finish => this.gamePage.showSuitPrompt(cardNumber, totalCards, finish));
@@ -1704,7 +1724,7 @@ export class GamePage {
     'playCard', 'discard', 'target', 'response', 'nullify',
     'showCard', 'yesNo', 'chooseSuit', 'zone', 'ransackHand', 'discardMulti', 'selectCard',
     'amazingGrace', 'zhanba', 'armorTrigger', 'weaponEffect', 'ironChainMode', 'genderWeapon', 'magicGuess',
-    'metaphor', 'ventiFree',
+    'metaphor', 'ventiFree', 'skillChoice', 'skillMultiChoice',
   ]);
 
   /** Preserve the server request deadline when a driver also asks to display its timer. */
@@ -1894,9 +1914,19 @@ export class GamePage {
         case 'discardMulti':
           await this.humanDriver.promptDiscardMulti(data.state, data.count, data.ctx);
           break;
+        case 'skillChoice':
+          await this.humanDriver.promptSelectOption(data.state, data.title, data.options || []);
+          break;
+        case 'skillMultiChoice': {
+          const allowed = new Set<number>(data.allowedIndices || []);
+          await this.humanDriver.promptSelectMultipleCards(data.state, data.title,
+            card => allowed.has(data.state.handCards.findIndex((candidate: Card) => candidate.id === card.id)));
+          break;
+        }
         case 'selectCard':
           // filter 无法序列化，客户端无法验证；服务端 RemotePlayerDriver 会自行校验
-          await this.humanDriver.promptSelectCard(data.state, data.title || '选择一张牌', undefined, data.ctx);
+          await this.humanDriver.promptSelectCard(data.state, data.title || '选择一张牌',
+            Array.isArray(data.validCardIds) ? (card: Card) => data.validCardIds.includes(card.id) : undefined, data.ctx);
           break;
         default:
           console.warn(`[PVP] 未处理的 prompt 类型: ${type}`);
@@ -3482,6 +3512,43 @@ export class GamePage {
 
   showMagicGuessPrompt(resolve: (value: boolean) => void): void {
     this.showYesNoPrompt('【魔术】猜测桌面暗置牌的类别', resolve, ['基本牌', '非基本牌']);
+  }
+
+  /** Shared skill selector: explicit confirmation, cancellation and keyboard-accessible buttons. */
+  showSkillChoicePrompt(title: string, options: string[], min: number, max: number,
+    resolve: (indices: number[]) => void): () => void {
+    if (!options.length) { resolve([]); return () => {}; }
+    const overlay = document.createElement('div');
+    overlay.className = 'game-modal-overlay skill-choice-overlay';
+    const modal = document.createElement('div');
+    modal.className = 'game-modal skill-choice-modal';
+    modal.setAttribute('role', 'dialog'); modal.setAttribute('aria-label', title);
+    const heading = document.createElement('h3'); heading.textContent = title;
+    const hint = document.createElement('p'); hint.textContent = max === 1 ? '选择一项后确认，可取消。' : '可多选手牌，确认后交出；取消不交牌。';
+    const list = document.createElement('div'); list.className = 'skill-choice-list';
+    const selected = new Set<number>();
+    const confirm = document.createElement('button'); confirm.className = 'btn btn-gold'; confirm.textContent = '确认选择'; confirm.disabled = true;
+    options.forEach((text, index) => {
+      const button = document.createElement('button'); button.type = 'button'; button.className = 'modal-btn';
+      button.textContent = text; button.setAttribute('aria-pressed', 'false');
+      button.onclick = () => {
+        if (selected.has(index)) selected.delete(index);
+        else { if (max === 1) selected.clear(); if (selected.size < max) selected.add(index); }
+        Array.from(list.children).forEach((item, i) => {
+          item.classList.toggle('selected', selected.has(i)); item.setAttribute('aria-pressed', String(selected.has(i)));
+        });
+        confirm.disabled = selected.size < min;
+        confirm.textContent = max === 1 ? '确认选择' : `确认交出 ${selected.size} 张`;
+      };
+      list.append(button);
+    });
+    const cancel = document.createElement('button'); cancel.className = 'btn btn-ghost'; cancel.textContent = '取消';
+    const close = (indices: number[]) => { overlay.remove(); resolve(indices); };
+    confirm.onclick = () => { if (selected.size >= min) close([...selected]); };
+    cancel.onclick = () => close([]);
+    modal.append(heading, hint, list, confirm, cancel); overlay.append(modal);
+    this.mountTransient(overlay);
+    return () => overlay.remove();
   }
 
   showSuitPrompt(cardNumber: number, totalCards: number, resolve: (suit: CardSuit) => void): () => void {

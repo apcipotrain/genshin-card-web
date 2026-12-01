@@ -4,6 +4,7 @@
   "description": "原神杀 - 网页版杀牌游戏（支持PVE和PVP联机）",
   "type": "module",
   "scripts": {
+    "test:skills:audit": "node --import tsx --import ./tests/setup-content.ts --test tests/AllHeroInteractions.test.ts",
     "dev": "vite",
     "build": "vite build",
     "typecheck": "tsc --noEmit && tsc -p server/tsconfig.json --noEmit",

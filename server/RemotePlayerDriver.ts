@@ -235,6 +235,30 @@ export class RemotePlayerDriver implements IPlayerDriver {
   async promptYesNo(question: string): Promise<boolean> {
     return this.request('yesNo', { question }, false);
   }
+  async promptSelectOption(state: PlayerState, title: string, options: string[]): Promise<number> {
+    if (!options.length) return -1;
+    const result = await this.request('skillChoice', { state: this.sanitizeState(state), title, options }, -1);
+    return Number.isInteger(result) && result >= 0 && result < options.length ? result : -1;
+  }
+  async promptChoice(state: PlayerState, options: string[], title: string): Promise<number> {
+    return this.promptSelectOption(state, title, options);
+  }
+  async promptSelectSkill(state: PlayerState, skills: { name: string; desc: string }[]): Promise<number> {
+    return this.promptSelectOption(state, '残魂 · 选择获得的技能', skills.map(s => `${s.name}：${s.desc}`));
+  }
+  async promptNaviaPersuadeMode(state: PlayerState): Promise<number> {
+    const index = await this.promptSelectOption(state, '说服 · 选择方式', ['交出一张手牌：目标下回合不能出杀', '获得目标手牌：目标下回合不能成为杀的目标']);
+    return index < 0 ? 0 : index + 1;
+  }
+  async promptSelectMultipleCards(state: PlayerState, title: string, filter: (card: Card) => boolean): Promise<number[]> {
+    const allowedIndices = state.handCards.flatMap((card, index) => filter(card) ? [index] : []);
+    if (!allowedIndices.length) return [];
+    const originalIds = state.handCards.map(card => card.id);
+    const result = await this.request('skillMultiChoice', { state: this.sanitizeState(state), title, allowedIndices }, []);
+    if (!Array.isArray(result) || result.length > allowedIndices.length || new Set(result).size !== result.length) return [];
+    return result.every(index => Number.isInteger(index) && allowedIndices.includes(index)
+      && state.handCards[index]?.id === originalIds[index] && filter(state.handCards[index])) ? result : [];
+  }
 
   async promptMagicGuess(state: PlayerState, ctx: GameContextSnapshot): Promise<boolean> {
     return this.request('magicGuess', {
@@ -272,22 +296,26 @@ export class RemotePlayerDriver implements IPlayerDriver {
   }
 
   async promptSelectCard?(state: PlayerState, title: string, filter: (card: Card) => boolean, ctx: GameContextSnapshot): Promise<number> {
+    const originalIds = state.handCards.map(card => card.id);
     // filter 函数无法序列化，特殊处理：客户端显示所有手牌，服务端校验
     return this.request('selectCard', {
       state: this.sanitizeState(state),
       title,
       filterHint: 'all', // 提示客户端显示所有手牌（filter无法序列化）
+      validCardIds: state.handCards.filter(filter).map(card => card.id),
       ctx: this.sanitizeContext(ctx),
     }, -1).then((result: number) => {
       // 服务端校验：确保返回的牌符合filter
-      if (result >= 0 && result < state.handCards.length) {
+      if (Number.isInteger(result) && result >= 0 && result < state.handCards.length
+          && state.handCards[result].id === originalIds[result]) {
         const card = state.handCards[result];
         if (!filter(card)) {
           console.warn(`[RemotePlayerDriver] 客户端选择的牌不符合filter: ${card.name}, 返回-1`);
           return -1;
         }
+        return result;
       }
-      return result;
+      return -1;
     });
   }
 
