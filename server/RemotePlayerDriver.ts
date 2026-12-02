@@ -12,22 +12,27 @@ import { serializeForPvpViewer } from './PvpVisibility.js';
 
 export class RemotePlayerDriver implements IPlayerDriver {
   readonly playerId: number;
-  private socket: Socket;
-  private pendingResolves: Map<string, { resolve: (v: any) => void; defaultValue: any }> = new Map();
+  private socket: Socket | null;
+  private socketReady = true;
+  private pendingResolves: Map<string, { resolve: (v: any) => void; defaultValue: any; type: string; data: any; deadline: number }> = new Map();
   private requestIdCounter = 0;
   private readonly requestPrefix = randomUUID();
   private disposed = false;
   private activeSkillRequest: string | null = null;
+  private sharedHandCardRequest: number | null = null;
   private plannedTargets: Array<{ reason: string; targetId: number | null }> = [];
   private plannedIronChainMode: 'recast' | 'chain' | null = null;
   private unregisterSession: () => void;
   private readonly onResponse = (data: { requestId: string; result: any }) => {
     if (!this.disposed && data && typeof data.requestId === 'string') {
-      this.pendingResolves.get(data.requestId)?.resolve(data.result);
+      if (!this.socketReady) return;
+      const pending = this.pendingResolves.get(data.requestId);
+      pending?.resolve(Date.now() >= pending.deadline ? pending.defaultValue : data.result);
     }
   };
 
-  constructor(playerId: number, socket: Socket, private session = new GameSession()) {
+  constructor(playerId: number, socket: Socket, private session = new GameSession(),
+    private readonly authorizedHandPlayers: () => ReadonlySet<number> = () => new Set()) {
     this.playerId = playerId;
     this.socket = socket;
 
@@ -36,18 +41,43 @@ export class RemotePlayerDriver implements IPlayerDriver {
   }
 
   /** 更新 socket（重连时调用） */
-  updateSocket(socket: Socket): void {
+  updateSocket(socket: Socket, replay = true): void {
     if (this.disposed) return;
-    this.socket.off('prompt_response', this.onResponse);
+    this.socket?.off('prompt_response', this.onResponse);
     this.socket = socket;
+    this.socketReady = false;
     socket.on('prompt_response', this.onResponse);
+    if (replay) this.resumePendingRequests();
+  }
+
+  /** Preserve pending promises and their original deadlines while transport is unavailable. */
+  detachSocket(): void {
+    this.socket?.off('prompt_response', this.onResponse);
+    this.socket = null;
+    this.socketReady = false;
+  }
+
+  /** Called only after the resumed board has installed its snapshot and event listeners. */
+  resumePendingRequests(): void {
+    if (this.disposed || !this.socket) return;
+    this.socketReady = true;
+    for (const [requestId, pending] of [...this.pendingResolves]) {
+      if (Date.now() >= pending.deadline) pending.resolve(pending.defaultValue);
+      else this.sendPrompt(requestId, pending);
+    }
+  }
+
+  private sendPrompt(requestId: string, pending: { type: string; data: any; deadline: number }): void {
+    if (!this.socketReady) return;
+    this.socket?.emit('prompt', { requestId, type: pending.type, data: pending.data,
+      deadline: pending.deadline, timeoutSec: Math.max(0, pending.deadline - Date.now()) / 1000 });
   }
 
   /** Detach a departing player; remaining players may continue against AI. */
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
-    this.socket.off('prompt_response', this.onResponse);
+    this.socket?.off('prompt_response', this.onResponse);
     this.unregisterSession?.();
     for (const pending of [...this.pendingResolves.values()]) pending.resolve(pending.defaultValue);
     this.pendingResolves.clear();
@@ -66,18 +96,13 @@ export class RemotePlayerDriver implements IPlayerDriver {
         resolve(defaultValue);
       }, HUMAN_DECISION_TIMEOUT_MS);
 
-      this.pendingResolves.set(requestId, { resolve, defaultValue });
-
-      this.socket.emit('prompt', {
-        requestId,
-        type,
-        data,
-        timeoutSec: HUMAN_DECISION_TIMEOUT_MS / 1000,
-      });
+      const pending = { resolve, defaultValue, type, data, deadline: Date.now() + HUMAN_DECISION_TIMEOUT_MS };
+      this.pendingResolves.set(requestId, pending);
+      this.sendPrompt(requestId, pending);
       return () => {
         clearTimeout(timer);
         this.pendingResolves.delete(requestId);
-        this.socket.emit('prompt_closed', { requestId });
+        if (this.socketReady) this.socket?.emit('prompt_closed', { requestId });
       };
     });
   }
@@ -89,15 +114,20 @@ export class RemotePlayerDriver implements IPlayerDriver {
     const result: unknown = await this.request('playCard', {
       state: this.sanitizeState(state), ctx: this.sanitizeContext(ctx),
     }, -1);
-    if (typeof result === 'number') return Number.isInteger(result) ? result : -1;
+    if (typeof result === 'number') return Number.isInteger(result) && result >= -2 && result < state.handCards.length ? result : -1;
     if (!result || typeof result !== 'object' || Array.isArray(result)) return -1;
     const decision = result as Record<string, unknown>;
+    if ('sharedCardId' in decision && ('skillId' in decision || 'cardIndex' in decision)) return -1;
     if (typeof decision.skillId === 'string' && decision.skillId.length <= 100) {
       this.activeSkillRequest = decision.skillId;
       return -3;
     }
-    const cardIndex = decision.cardIndex;
-    if (typeof cardIndex !== 'number' || !Number.isInteger(cardIndex)
+    const shared = 'sharedCardId' in decision;
+    const cardIndex = shared ? -4 : decision.cardIndex;
+    if (shared) {
+      if (typeof decision.sharedCardId !== 'number' || !Number.isSafeInteger(decision.sharedCardId) || decision.sharedCardId < 0) return -1;
+      this.sharedHandCardRequest = decision.sharedCardId;
+    } else if (typeof cardIndex !== 'number' || !Number.isInteger(cardIndex)
         || cardIndex < -2 || cardIndex >= state.handCards.length) return -1;
     if (Array.isArray(decision.targets)) {
       this.plannedTargets = decision.targets.slice(0, 16).flatMap(target => {
@@ -111,7 +141,7 @@ export class RemotePlayerDriver implements IPlayerDriver {
     if (decision.ironChainMode === 'chain' || decision.ironChainMode === 'recast') {
       this.plannedIronChainMode = decision.ironChainMode;
     }
-    return cardIndex;
+    return cardIndex as number;
   }
 
   takeActiveSkillRequest(): string | null {
@@ -120,8 +150,15 @@ export class RemotePlayerDriver implements IPlayerDriver {
     return skillId;
   }
 
+  takeSharedHandCardRequest(): number | null {
+    const cardId = this.sharedHandCardRequest;
+    this.sharedHandCardRequest = null;
+    return cardId;
+  }
+
   private clearPlayDecision(): void {
     this.activeSkillRequest = null;
+    this.sharedHandCardRequest = null;
     this.plannedTargets = [];
     this.plannedIronChainMode = null;
   }
@@ -320,10 +357,17 @@ export class RemotePlayerDriver implements IPlayerDriver {
   }
 
   private sanitizeState(state: PlayerState): any {
-    return serializeForPvpViewer(state, this.playerId);
+    const authorized = this.authorizedHandPlayers();
+    const projected = serializeForPvpViewer(state, this.playerId, authorized);
+    if (state.id === this.playerId && authorized.size) projected._sharedHandPartnerId = [...authorized][0];
+    return projected;
   }
 
   private sanitizeContext(ctx: GameContextSnapshot): any {
-    return serializeForPvpViewer(ctx, this.playerId);
+    const authorized = this.authorizedHandPlayers();
+    const projected = serializeForPvpViewer(ctx, this.playerId, authorized);
+    const viewer = projected.players?.find((player: any) => player.id === this.playerId);
+    if (viewer && authorized.size) viewer._sharedHandPartnerId = [...authorized][0];
+    return projected;
   }
 }

@@ -1,0 +1,30 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { SkillManager } from '../src/core/skills/SkillManager';
+import { DeckManager } from '../src/core/DeckManager';
+import { EventBus } from '../src/core/EventBus';
+import { createPlayer } from '../src/core/Player';
+import { createCard } from '../src/core/Card';
+import { CARD_DATA } from '../src/data/CardData';
+import { GameEvent, GenderType, type IPlayerDriver } from '../src/core/types';
+import { serializeForPvpViewer } from '../server/PvpVisibility';
+
+test('Guji private deck details are visible only to the owner while the skill activation stays public', async () => {
+  const actor = createPlayer(0, '八重', 'yae', '八重神子', GenderType.Female, 5);
+  const other = createPlayer(1, '琴', 'jean', '琴', GenderType.Female, 5);
+  const bus = new EventBus(), deck = new DeckManager(bus);
+  deck.drawPile = CARD_DATA.slice(0, 3).map(createCard);
+  const events: any[] = [];
+  bus.on(GameEvent.Log, event => events.push(event));
+  const driver = { promptYesNo: async () => true, promptSelectCard: async () => 0, promptTarget: async () => null } as unknown as IPlayerDriver;
+  const skills = new SkillManager(deck, bus, {} as any, new Map([[0, driver]]), [actor, other]);
+  await skills.yaeGuji(actor);
+  const privateLog = events.find(event => String(event.data.message).includes('观看牌堆顶'));
+  assert.ok(privateLog);
+  assert.deepEqual(privateLog.data.visibleTo, [actor.id]);
+  assert.equal(serializeForPvpViewer(privateLog, other.id), null);
+  assert.equal(serializeForPvpViewer(privateLog, actor.id).data.message, privateLog.data.message);
+  const activation = events.find(event => event.data.skillName === '宫司');
+  assert.ok(activation);
+  assert.ok(serializeForPvpViewer(activation, other.id));
+});

@@ -113,7 +113,7 @@ export interface SkillManager {
   onFireworkExplosion(player: PlayerState): Promise<boolean>;
   addNeuvilletteSkills(skills: SkillInfo[], player: PlayerState, ctx: GameContextSnapshot): void;
   onBeforeJudgeEffect(judgeCard: Card, judgeTarget: PlayerState): Promise<{ modified: boolean; card: Card }>;
-  neuvilletteDragonAuthority(judgeCard: Card, kitName: string, effectTriggered: boolean): void;
+  neuvilletteDragonAuthority(judgeCard: Card, kitName: string, effectTriggered: boolean): Promise<void>;
   addYaeSkills(skills: SkillInfo[], player: PlayerState, ctx: GameContextSnapshot): void;
   yaeCharm(player: PlayerState, ctx: GameContextSnapshot): Promise<boolean>;
   yaeCharmResolve(player: PlayerState, actor: PlayerState, target: PlayerState): Promise<void>;
@@ -189,7 +189,7 @@ export interface SkillManager {
   onKokomiPeachGarden(source: PlayerState, totalHealed: number): void;
   addKinichSkills(skills: SkillInfo[], player: PlayerState, ctx: GameContextSnapshot): void;
   kinichFireback(player: PlayerState, ctx: GameContextSnapshot): Promise<boolean>;
-  onKinichAjaw(source: PlayerState, target: PlayerState): void;
+  onKinichAjaw(source: PlayerState, target: PlayerState): Promise<void>;
   kinichAjawExecute(source: PlayerState): Promise<void>;
   onXiaoGoldenwingSlash(target: PlayerState, source: PlayerState, slashCard: Card): Promise<SkillHookResult>;
   isKinichPriceActive(target: PlayerState): boolean;
@@ -281,6 +281,9 @@ export interface SkillManager {
   addInevSkills(skills: SkillInfo[], player: PlayerState, ctx: GameContextSnapshot): void;
   inevMirrorCheck(player: PlayerState, cardJustPlayed: Card): void;
   getModNumber(num: number): number;
+  getEffectiveCardNumber(owner: PlayerState | undefined, card: Card): number;
+  reportEffectiveCardNumber(owner: PlayerState, card: Card, reason: string): number;
+  onMediatedDiscard(card: Card, owner?: PlayerState): boolean;
   addTighnariSkills(skills: SkillInfo[], player: PlayerState, ctx: GameContextSnapshot): void;
   tighnariPatrol(player: PlayerState, ctx: GameContextSnapshot): Promise<void>;
   tighnariBiologyPrompt(player: PlayerState, ctx: GameContextSnapshot): Promise<boolean>;

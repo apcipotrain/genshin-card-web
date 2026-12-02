@@ -3,6 +3,7 @@
 // ============================================================
 
 import type { Server as SocketIOServer, Socket } from 'socket.io';
+import { randomUUID } from 'node:crypto';
 import {
   PlayerState, RoleType, GameEvent, Card, GenderType, EquipmentType,
   IPlayerDriver, GameContextSnapshot
@@ -36,6 +37,7 @@ interface PlayerSlotInfo {
 }
 
 export class GameHost {
+  static readonly RECONNECT_GRACE_MS = 60_000;
   readonly contentCatalog: ContentCatalog;
   private roomId: string;
   private io: SocketIOServer;
@@ -55,6 +57,12 @@ export class GameHost {
   private gameStarted = false;
   private monarchPlayerId: number = -1; // 从选将阶段确定的君主 playerId
   private escapedPlayerIds: Set<number> = new Set(); // 中途逃跑的真人玩家
+  private reconnectTimers = new Map<number, ReturnType<typeof setTimeout>>();
+  private resumeTickets = new Map<string, string>();
+  private readySockets = new Set<string>();
+  private startedAt = 0;
+  private resumePhase = 'Prepare';
+  private resumeCurrentPlayerId = -1;
 
   /** 获取牌堆剩余数量（供外部读取） */
   get deckPileCount(): number {
@@ -139,6 +147,7 @@ export class GameHost {
       });
       if (socketId) {
         this.socketToPlayerId.set(socketId, playerId);
+        this.readySockets.add(socketId);
       }
 
       playerId++;
@@ -187,7 +196,7 @@ export class GameHost {
       } else if (slotInfo.socketId) {
         const socket = this.io.sockets.sockets.get(slotInfo.socketId);
         if (socket) {
-          this.drivers.set(pid, new RemotePlayerDriver(pid, socket, this.session));
+          this.drivers.set(pid, new RemotePlayerDriver(pid, socket, this.session, () => this.getAuthorizedHandPlayerIds(pid)));
         } else {
           // 断线了，用AI暂代
           this.drivers.set(pid, new DelayedAIDriver(pid, () => DEFAULT_AI_DECISION_DELAY_MS, this.session, this.contentCatalog));
@@ -246,6 +255,12 @@ export class GameHost {
       if (skipEvents.has(eventType as GameEvent)) continue;
       this.eventBus.on(eventType, (eventData) => {
         try {
+          if (eventType === GameEvent.TurnStarted) {
+            this.resumeCurrentPlayerId = Number(eventData.data.playerId);
+            this.resumePhase = 'Prepare';
+          } else if (eventType === GameEvent.PhaseChanged) {
+            this.resumePhase = String(eventData.data.phase);
+          }
           // 将当前玩家状态 + 牌堆数量注入到事件 data 中，让客户端能实时更新战场
           const enrichedData = {
             ...eventData,
@@ -260,7 +275,7 @@ export class GameHost {
           const visibleTo = eventData.data?.visibleTo;
           // 对每个真人玩家：脱敏后即时发送
           for (const [pid, slotInfo] of this.playerSlotMap) {
-            if (slotInfo.isAI || !slotInfo.socketId) continue;
+            if (slotInfo.isAI || !slotInfo.socketId || !this.readySockets.has(slotInfo.socketId)) continue;
             if (Array.isArray(visibleTo) && !visibleTo.includes(pid)) continue;
             const sanitized = this.sanitizeEventForPlayer(enrichedData, pid);
             this.io.to(slotInfo.socketId).emit('game_event', sanitized);
@@ -274,10 +289,12 @@ export class GameHost {
 
   /** 为特定玩家脱敏事件数据 */
   private sanitizeEventForPlayer(eventData: any, viewerPlayerId: number): any {
-    const cloned = serializeForPvpViewer(eventData, viewerPlayerId);
+    const authorizedHands = this.getAuthorizedHandPlayerIds(viewerPlayerId);
+    const cloned = serializeForPvpViewer(eventData, viewerPlayerId, authorizedHands);
 
     // 注入技能标记数据到玩家对象（全部状态标记，确保PVP客户端可用）
     const injectSkillMarks = (p: any) => {
+      if (p.id === viewerPlayerId && authorizedHands.size) p._sharedHandPartnerId = [...authorizedHands][0];
       p.attachedCardCount = this.skillManager?.getAttachedCardCount(p) ?? 0;
       const data = this.skillManager?.getData(p.id);
       if (data) {
@@ -332,8 +349,20 @@ export class GameHost {
     return this.sanitizeEventForPlayer({ players: this.players }, viewerPlayerId).players;
   }
 
-  /** 处理断线：换AI接替，标记逃跑 */
-  handleDisconnect(socketId: string): void {
+  /** Only a live, reciprocal contract recorded by the server authorizes another hand. */
+  private getAuthorizedHandPlayerIds(viewerPlayerId: number): ReadonlySet<number> {
+    const allowed = new Set<number>();
+    if (!this.skillManager || (this.skillManager as any)._clorindeTroupeActive) return allowed;
+    const viewer = this.players.find(player => player.id === viewerPlayerId && !player.isDead);
+    if (!viewer) return allowed;
+    const partnerId = this.skillManager.getData(viewerPlayerId).contractPartnerId;
+    const partner = this.players.find(player => player.id === partnerId && !player.isDead);
+    if (partner && partner.id !== viewerPlayerId && this.skillManager.getData(partner.id).contractPartnerId === viewerPlayerId) allowed.add(partner.id);
+    return allowed;
+  }
+
+  /** Explicit departure forfeits control. A transient disconnect retains decisions for 60 seconds. */
+  handleDisconnect(socketId: string, abandon = false): void {
     const playerId = this.socketToPlayerId.get(socketId);
     if (playerId === undefined) return;
 
@@ -341,17 +370,25 @@ export class GameHost {
     if (!slotInfo || slotInfo.isAI) return;
 
     slotInfo.socketId = null;
+    this.socketToPlayerId.delete(socketId);
+    this.readySockets.delete(socketId);
+    this.resumeTickets.delete(socketId);
     const oldDriver = this.drivers?.get(playerId);
-    if (oldDriver instanceof RemotePlayerDriver) oldDriver.dispose();
-
-    if (this.gameStarted) {
+    if (oldDriver instanceof RemotePlayerDriver) oldDriver.detachSocket();
+    const existingTimer = this.reconnectTimers.get(playerId);
+    if (existingTimer) clearTimeout(existingTimer);
+    const forfeit = () => {
+      this.reconnectTimers.delete(playerId);
+      slotInfo.token = null;
       // 游戏进行中：标记逃跑，用AI接替
       this.escapedPlayerIds.add(playerId);
+      if (oldDriver instanceof RemotePlayerDriver) oldDriver.dispose();
       if (this.drivers) {
         this.drivers.set(playerId, new DelayedAIDriver(playerId, () => DEFAULT_AI_DECISION_DELAY_MS, this.session, this.contentCatalog));
       }
-      console.log(`[GameHost] Player ${playerId} 逃跑，AI接替`);
-    }
+    };
+    if (abandon) forfeit();
+    else this.reconnectTimers.set(playerId, this.session.setTimeout(forfeit, GameHost.RECONNECT_GRACE_MS));
   }
 
   /** 检查是否还有人类玩家在线 */
@@ -362,26 +399,55 @@ export class GameHost {
     return false;
   }
 
-  /** 处理重连：换回 RemotePlayerDriver，清除逃跑标记 */
-  handleReconnect(socketId: string, socket: Socket): void {
-    const playerId = this.socketToPlayerId.get(socketId);
-    if (playerId === undefined) return;
+  hasReconnectableHumanPlayer(): boolean {
+    return [...this.playerSlotMap.values()].some(info => !info.isAI && info.token !== null);
+  }
 
-    const slotInfo = this.playerSlotMap.get(playerId);
-    if (!slotInfo) return;
-
-    slotInfo.socketId = socketId;
-    this.escapedPlayerIds.delete(playerId); // 重连清除逃跑标记
-
-    if (this.drivers && this.gameStarted) {
-      const existing = this.drivers.get(playerId);
-      if (existing instanceof RemotePlayerDriver) {
-        existing.updateSocket(socket);
-      } else {
-        this.drivers.set(playerId, new RemotePlayerDriver(playerId, socket, this.session));
-      }
-      console.log(`[GameHost] Player ${playerId} 重连，恢复RemoteDriver`);
+  /** Bind only an authenticated session token, never a client-supplied player ID. */
+  handleReconnect(token: string, socket: Socket): any | null {
+    if (!this.session.active || this.winner) return null;
+    const entry = [...this.playerSlotMap].find(([, info]) => !info.isAI && info.token === token);
+    if (!entry) return null;
+    const [playerId, info] = entry;
+    if (info.socketId) {
+      this.socketToPlayerId.delete(info.socketId);
+      this.readySockets.delete(info.socketId);
+      this.resumeTickets.delete(info.socketId);
     }
+    const timer = this.reconnectTimers.get(playerId);
+    if (timer) clearTimeout(timer);
+    this.reconnectTimers.delete(playerId);
+    info.socketId = socket.id;
+    this.socketToPlayerId.set(socket.id, playerId);
+    const driver = this.drivers.get(playerId);
+    if (!(driver instanceof RemotePlayerDriver)) return null;
+    driver.updateSocket(socket, false);
+    const resumeId = randomUUID();
+    this.resumeTickets.set(socket.id, resumeId);
+    return this.getResumeState(playerId, resumeId);
+  }
+
+  private getResumeState(playerId: number, resumeId: string): any {
+    return { roomId: this.roomId, resumeId, contentVersion: this.contentCatalog.version, contentCatalog: this.contentCatalog,
+      players: this.getSanitizedPlayers(playerId), yourPlayerId: playerId, monarchRegion: this.getMonarchRegion(),
+      drawPileCount: this.deckPileCount, phase: this.resumePhase, currentPlayerId: this.resumeCurrentPlayerId,
+      round: this.flowController?.roundCount ?? 0, turn: this.flowController?.currentTurnInRound ?? 0,
+      elapsedMs: this.startedAt ? Math.max(0, Date.now() - this.startedAt) : 0 };
+  }
+
+  /** Refresh the snapshot once more before replay, since the game may advance during page setup. */
+  resumeReady(socketId: string, resumeId: string): boolean {
+    if (!resumeId || this.resumeTickets.get(socketId) !== resumeId || !this.session.active) return false;
+    const playerId = this.socketToPlayerId.get(socketId);
+    if (playerId === undefined) return false;
+    this.resumeTickets.delete(socketId);
+    this.readySockets.add(socketId);
+    const state = this.getResumeState(playerId, resumeId);
+    const { contentCatalog, ...snapshot } = state;
+    this.io.to(socketId).emit('game_resume_state', snapshot);
+    const driver = this.drivers.get(playerId);
+    if (driver instanceof RemotePlayerDriver) driver.resumePendingRequests();
+    return true;
   }
 
   /** 设置君主（选将阶段确定后调用）。
@@ -418,6 +484,7 @@ export class GameHost {
   /** 开始游戏 */
   async start(): Promise<void> {
     this.gameStarted = true;
+    this.startedAt = Date.now();
     console.log(`[GameHost] 房间 ${this.roomId} 游戏开始！`);
 
     // 确保君主角色已预分配（setMonarchPlayerId 已设置role，其余角色由assignRoles随机分配）
@@ -429,6 +496,10 @@ export class GameHost {
 
   /** 终止游戏（所有玩家离开时调用） */
   abort(): void {
+    for (const timer of this.reconnectTimers.values()) clearTimeout(timer);
+    this.reconnectTimers.clear();
+    this.resumeTickets.clear();
+    this.readySockets.clear();
     this.session.dispose();
     this.eventBus?.clear();
     for (const driver of this.drivers?.values() ?? []) {

@@ -100,6 +100,7 @@ export class HumanWebUIDriver {
   /** PVP 模式下的 socket respond 回调（与 PVE Promise 并存，点击时同时触发两者） */
   private pvpRespond: ((v: any) => void) | null = null;
   private activeSkillRequest: string | null = null;
+  private sharedHandCardRequest: number | null = null;
   private plannedTargets: Array<{ reason: string; targetId: number | null }> = [];
   private plannedIronChainMode: 'recast' | 'chain' | null = null;
 
@@ -114,6 +115,7 @@ export class HumanWebUIDriver {
       this.plannedTargets = [];
       this.plannedIronChainMode = null;
       this.activeSkillRequest = null;
+      this.sharedHandCardRequest = null;
     });
   }
 
@@ -122,6 +124,7 @@ export class HumanWebUIDriver {
     this.plannedTargets = [];
     this.plannedIronChainMode = null;
     this.activeSkillRequest = null;
+    this.sharedHandCardRequest = null;
     for (const cancel of [...this.cancelMap.values()]) cancel();
     this.currentInteraction = null;
   }
@@ -198,6 +201,7 @@ export class HumanWebUIDriver {
   }
 
   async promptPlayCard(state: PlayerState, ctx: GameContextSnapshot): Promise<number> {
+    this.sharedHandCardRequest = null;
     this.plannedTargets = [];
     this.plannedIronChainMode = null;
     return this.waitForInput('playCard', -1, () => {
@@ -434,12 +438,18 @@ export class HumanWebUIDriver {
     this.resolveMap.get('playCard')?.(index);
   }
   takePlayCardSubmission(cardIndex: number) {
-    if (!this.plannedTargets.length && !this.plannedIronChainMode) return cardIndex;
-    const submission = { cardIndex, targets: this.plannedTargets,
+    if (cardIndex !== -4 && !this.plannedTargets.length && !this.plannedIronChainMode) return cardIndex;
+    const submission = { ...(cardIndex === -4 ? { sharedCardId: this.sharedHandCardRequest } : { cardIndex }), targets: this.plannedTargets,
       ironChainMode: this.plannedIronChainMode ?? undefined };
     this.plannedTargets = [];
     this.plannedIronChainMode = null;
+    this.sharedHandCardRequest = null;
     return submission;
+  }
+  resolveSharedHandCard(cardId: number, targets: Array<{ reason: string; targetId: number | null }> = [], ironChainMode: 'recast' | 'chain' | null = null): void {
+    if (!this.resolveMap.has('playCard')) return;
+    this.sharedHandCardRequest = cardId;
+    this.resolvePlayCard(-4, targets, ironChainMode);
   }
   requestActiveSkill(skillId: string): boolean {
     if (!this.session.active || !this.resolveMap.has('playCard')) return false;
@@ -488,6 +498,7 @@ export class GamePage {
   private battlePresentation: BattlePresentation | null = null;
   private pendingDiscardAnimations = new Map<number, ReturnType<typeof setTimeout>>();
   private readonly elapsedClock = new GameClock();
+  private elapsedBaseMs = 0;
   private readonly countdownClock = new GameClock();
   private transientElements = new Set<HTMLElement>();
   private tableInteraction: HTMLElement | null = null;
@@ -653,6 +664,7 @@ export class GamePage {
   // 出牌阶段选牌状态
   private selectedCardIndex: number = -1;
   private selectedCardState: PlayerState | null = null;
+  private selectedSharedCard: Card | null = null;
   private selectedCardCtx: GameContextSnapshot | null = null;
   private selectedPlayPlan: PlayTargetPlan | null = null;
   private selectedPlayTargets: number[] = [];
@@ -1160,13 +1172,23 @@ export class GamePage {
 
     this.startBGM();
 
-    if (this.mode === 'pvp' && this.roomId) {
+    if (this.mode === 'pvp' && this.roomId && state.params?.resume) {
+      const snapshot = state.params.resume as any;
+      this.pvpOnline = true;
+      this.initPVPOnline();
+      this.handlePVPGameStart(snapshot);
+      if (this.gameStarted) socketManager.emit('resume_game_ready', { roomId: this.roomId, resumeId: snapshot.resumeId });
+    } else if (this.mode === 'pvp' && this.roomId) {
       // PVP 联机模式：由服务器驱动游戏
       this.showPVPHeroSelect(state);
     } else {
       // PVE 本地模式：客户端驱动游戏
       void this.loadPVEContent(this.session);
     }
+  }
+
+  public resumePVP(snapshot: any): void {
+    this.onEnter({ page: 'game', params: { mode: 'pvp', roomId: snapshot.roomId, resume: snapshot } });
   }
 
   private async loadPVEContent(session: GameSession): Promise<void> {
@@ -1364,6 +1386,10 @@ export class GamePage {
       this.handlePVPGameStart(data);
     }));
     this.pvpUnsubs.push(socketManager.on('game_event', (data: any) => this.handlePVPGameEvent(data)));
+    this.pvpUnsubs.push(socketManager.on('game_resume_state', (data: any) => {
+      if (data.roomId !== this.roomId || data.yourPlayerId !== this.pvpMyPlayerId) return;
+      this.applyPVPResumeState(data);
+    }));
     this.pvpUnsubs.push(socketManager.on('prompt', (data: any) => this.handlePVPPrompt(data)));
     this.pvpUnsubs.push(socketManager.on('prompt_closed', (data: any) => this.closePVPInteraction(data.requestId)));
     this.pvpUnsubs.push(socketManager.on('__disconnected', () => {
@@ -1373,7 +1399,7 @@ export class GamePage {
     }));
     this.pvpUnsubs.push(socketManager.on('__reconnected', () => {
       showConnection('连接已恢复', 'returned');
-      this.showPrompt('连接已恢复；若原对局由 AI 接替，请返回房间列表重新进入。');
+      this.showPrompt('连接已恢复，正在同步原对局…');
     }));
     this.pvpUnsubs.push(socketManager.on('game_over', (data: any) => this.handlePVPGameOver(data)));
   }
@@ -1412,6 +1438,7 @@ export class GamePage {
     driversMap.set(this.pvpMyPlayerId, this.humanDriver as any as IPlayerDriver);
     const damageSystem = new DamageSystem(this.deck, this.eventBus, driversMap, this.players);
     this.skillManager = new SkillManager(this.deck, this.eventBus, damageSystem, driversMap, this.players, this.contentCatalog);
+    this.syncPVPSharedHands();
 
     // 隐藏选将界面
     this.heroSelectEl.hidden = true;
@@ -1436,7 +1463,25 @@ export class GamePage {
     // 渲染初始战场
     this.renderBattlefield();
     this.renderHandCards();
-    this.addLog('游戏开始！PVP 联机模式');
+    if (data.resumeId) {
+      this.applyPVPResumeState(data);
+      this.addLog('已恢复原对局，继续等待当前操作。');
+    } else this.addLog('游戏开始！PVP 联机模式');
+  }
+
+  private applyPVPResumeState(data: any): void {
+    this.players = data.players.map((player: any) => this.mapServerPlayerToLocal(player));
+    bindRuleCatalog(this.players, this.contentCatalog!);
+    if (this.skillManager) this.skillManager.allPlayers = this.players;
+    this.syncPVPSharedHands();
+    this.currentTurnPlayerId = Number(data.currentPlayerId ?? -1);
+    this.roundLabelEl.textContent = String(data.round ?? 0);
+    this.roundNumEl.textContent = String(data.turn ?? 0);
+    this.deckCountEl.textContent = String(data.drawPileCount ?? 0);
+    this.showTurnPhase(String(data.phase ?? 'Prepare'), this.currentTurnPlayerId);
+    this.startTimer(Math.max(0, Number(data.elapsedMs) || 0));
+    this.renderBattlefield();
+    this.renderHandCards();
   }
 
   /** 将服务器发来的玩家数据映射为本地 PlayerState 格式 */
@@ -1445,7 +1490,7 @@ export class GamePage {
     const extraMarks: any = {};
     for (const key of [
       '_jadeCount', '_musouCount', '_emptyMoonCount', '_frostMoonCount',
-      '_hasFireworkMark', '_sealedSuits', '_contractPartnerId',
+      '_hasFireworkMark', '_sealedSuits', '_contractPartnerId', '_sharedHandPartnerId',
       '_leaderActive', '_leaderDamageTaken', '_butterflyActive',
       '_nilouStance', '_mapleLeaves', '_knowledgeCards',
       '_mercenaryActive', '_mercenaryTargetId', '_iceFeatherCount', '_nautilusCount',
@@ -1487,6 +1532,17 @@ export class GamePage {
   }
 
   /** 将服务器发来的 Card 数据映射为本地 Card 格式 */
+  private syncPVPSharedHands(): void {
+    if (!this.skillManager || this.mode !== 'pvp') return;
+    this.skillManager.allPlayers = this.players;
+    const self = this.players.find(player => player.id === this.pvpMyPlayerId);
+    const partnerId = (self as any)?._sharedHandPartnerId;
+    const data = this.skillManager.getData(this.pvpMyPlayerId);
+    if (Number.isInteger(partnerId) && this.players.some(player => player.id === partnerId && !player.isDead)) data.contractPartnerId = partnerId;
+    else delete data.contractPartnerId;
+  }
+
+  /** 将服务器发来的 Card 数据映射为本地 Card 格式 */
   private mapServerCardToLocal(c: any): Card {
     return {
       id: c.id ?? 0,
@@ -1496,6 +1552,7 @@ export class GamePage {
       type: c.type || '',
       description: c.description || '',
       cardSource: null, // 服务器已脱敏，无 cardSource
+      ...(c.hidden ? { hidden: true } : {}),
     } as Card;
   }
 
@@ -1520,6 +1577,7 @@ export class GamePage {
     if (data.data?.players) {
       this.players = data.data.players.map((p: any) => this.mapServerPlayerToLocal(p));
       bindRuleCatalog(this.players, this.contentCatalog ?? getContentCatalog());
+      this.syncPVPSharedHands();
     }
 
     // 更新牌堆数量（PVP 模式下从服务端事件中获取）
@@ -1833,6 +1891,10 @@ export class GamePage {
     });
 
     // 更新自己的玩家数据（prompt 带有最新的 state）
+    if (Array.isArray(data.ctx?.players)) {
+      this.players = data.ctx.players.map((player: any) => this.mapServerPlayerToLocal(player));
+      bindRuleCatalog(this.players, this.contentCatalog ?? getContentCatalog());
+    }
     if (data.state) {
       const myIdx = this.players.findIndex(p => p.id === this.pvpMyPlayerId);
       if (myIdx >= 0) {
@@ -1841,6 +1903,7 @@ export class GamePage {
           attachedCardCount: this.players[myIdx].attachedCardCount,
         });
       }
+      this.syncPVPSharedHands();
       // 重新渲染手牌，确保 DOM 与最新 state 同步（击杀反贼摸3牌等场景）
       this.renderHandCards();
     }
@@ -2504,13 +2567,14 @@ export class GamePage {
 
   // ======================== 计时器 ========================
 
-  private startTimer(): void {
+  private startTimer(elapsedMs = 0): void {
     this.stopTimer();
+    this.elapsedBaseMs = Math.max(0, elapsedMs);
     this.elapsedClock.start();
-    this.timerSeconds = 0;
+    this.timerSeconds = Math.floor(this.elapsedBaseMs / 1000);
     this.updateTimerDisplay();
     this.timerInterval = this.session.setInterval(() => {
-      this.timerSeconds = this.elapsedClock.elapsedSeconds;
+      this.timerSeconds = Math.floor((this.elapsedBaseMs + this.elapsedClock.elapsedMs) / 1000);
       this.updateTimerDisplay();
       this.tickWallpaper();
     }, 250);
@@ -2520,7 +2584,7 @@ export class GamePage {
     if (this.timerInterval) clearInterval(this.timerInterval);
     this.timerInterval = null;
     if (this.elapsedClock.running) {
-      this.timerSeconds = this.elapsedClock.elapsedSeconds;
+      this.timerSeconds = Math.floor((this.elapsedBaseMs + this.elapsedClock.elapsedMs) / 1000);
       this.elapsedClock.stop();
       this.updateTimerDisplay();
     }
@@ -2837,11 +2901,8 @@ export class GamePage {
             el.classList.add('playable');
             cardEl.onclick = (e) => {
               e.stopPropagation();
-              this.clearHighlights();
-              this.actionBarEl.style.display = 'none';
-              // 把契约对象的牌移入自己手牌，直接出牌
-              this.humanDriver?.resolvePlayCard(useSharedHandCard(state, partner, cardIdx));
-              this.hidePrompt();
+              // Selection is only a preview; the authoritative rule moves the card after confirmation.
+              this.toggleCardSelection(cardIdx, cardEl, state, ctx, card);
             };
           } else {
             el.classList.add('dimmed');
@@ -2882,8 +2943,8 @@ export class GamePage {
   }
 
   /** 切换卡片选中/取消选中 */
-  private toggleCardSelection(cardIdx: number, cardEl: HTMLElement, state: PlayerState, ctx: GameContextSnapshot): void {
-    if (this.selectedCardIndex === cardIdx) {
+  private toggleCardSelection(cardIdx: number, cardEl: HTMLElement, state: PlayerState, ctx: GameContextSnapshot, sharedCard: Card | null = null): void {
+    if (this.selectedCardIndex === cardIdx && this.selectedSharedCard?.id === sharedCard?.id) {
       // 取消选中：恢复 playable 状态
       this.highlightPlayableCards(state, ctx);
       this.showPrompt('出牌阶段 - 选择手牌，再选择目标并确认');
@@ -2903,7 +2964,8 @@ export class GamePage {
     cardEl.classList.remove('playable');
     cardEl.classList.add('selected');
     this.selectedCardIndex = cardIdx;
-    this.selectedPlayPlan = ctx.playTargets?.[state.handCards[cardIdx].id] ?? null;
+    this.selectedSharedCard = sharedCard;
+    this.selectedPlayPlan = ctx.playTargets?.[(sharedCard ?? state.handCards[cardIdx]).id] ?? null;
     this.selectedPlayTargets = [];
     this.playEndBtnEl.textContent = '取消选择';
     this.showPlayConfirmButton();
@@ -2934,7 +2996,7 @@ export class GamePage {
     const confirm = this.actionBarEl.querySelector<HTMLButtonElement>('#play-confirm-btn');
     if (!confirm) return;
     if (!plan) {
-      const card = this.selectedCardState?.handCards[this.selectedCardIndex];
+      const card = this.selectedSharedCard ?? this.selectedCardState?.handCards[this.selectedCardIndex];
       this.showPrompt(card ? '已选【' + card.name + '】 · 点击确认出牌' : '选择手牌出牌');
       return;
     }
@@ -2973,6 +3035,8 @@ export class GamePage {
       e.stopPropagation();
       if (this.selectedCardIndex < 0 || btn.disabled) return;
       const cardIdx = this.selectedCardIndex;
+      const sharedCard = this.selectedSharedCard;
+      const state = this.selectedCardState;
       const plan = this.selectedPlayPlan;
       const selected = [...this.selectedPlayTargets];
       const recast = plan?.mode === 'chain' && selected.length === 0;
@@ -2981,7 +3045,14 @@ export class GamePage {
       })) ?? [];
       this.clearHighlights();
       this.actionBarEl.style.display = 'none';
-      this.humanDriver?.resolvePlayCard(cardIdx, targets, plan?.mode === 'chain' ? recast ? 'recast' : 'chain' : null);
+      const chainMode = plan?.mode === 'chain' ? recast ? 'recast' : 'chain' : null;
+      if (sharedCard && this.mode === 'pvp') this.humanDriver?.resolveSharedHandCard(sharedCard.id, targets, chainMode);
+      else if (sharedCard && state) {
+        const partner = getSharedHandPartner(state, this.players, this.skillManager);
+        const index = partner?.handCards.findIndex(card => card.id === sharedCard.id) ?? -1;
+        if (!partner || index < 0) return;
+        this.humanDriver?.resolvePlayCard(useSharedHandCard(state, partner, index), targets, chainMode);
+      } else this.humanDriver?.resolvePlayCard(cardIdx, targets, chainMode);
       this.hidePrompt();
     });
     this.actionBarEl.prepend(btn);
@@ -3479,6 +3550,7 @@ export class GamePage {
     // 重置选牌状态
     this.selectedCardIndex = -1;
     this.selectedCardState = null;
+    this.selectedSharedCard = null;
     this.selectedCardCtx = null;
   }
 

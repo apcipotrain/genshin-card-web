@@ -74,7 +74,6 @@ class App {
       const savedToken = socketManager.getSavedToken();
       if (savedToken) {
         socketManager.setToken(savedToken);
-        socketManager.emit('auth_token', { token: savedToken });
       }
     });
 
@@ -95,8 +94,18 @@ class App {
       socketManager.setToken(null);
     });
 
-    // 服务器重连旧房间：如果旧房间有活动游戏则不再自动拉回（避免重复进入旧对局）
-    // 用户可以自行在 MatchPage 创建新房间，create_room 会自动清理旧房间
+    socketManager.on('game_resume', (data: any) => {
+      // Re-enter in place: hiding the active GamePage would intentionally leave its room.
+      if (this.currentPage === 'game') this.gamePage.resumePVP(data);
+      else router.navigate('game', { mode: 'pvp', roomId: data.roomId, resume: data });
+    });
+    socketManager.on('session_replaced', () => {
+      socketManager.releaseReplacedSession();
+      // The old socket is already revoked server-side. Tear down its local requests.
+      router.navigate('login');
+    });
+
+    // Waiting-room restoration does not restart a selection or create a second match.
     socketManager.on('reconnected', (data: any) => {
       console.log('[App] 服务器重连旧房间:', data.roomId, '当前页:', this.currentPage);
       // 不自动跳转 — 让用户自己决定是否回到旧房间

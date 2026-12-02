@@ -7,9 +7,9 @@ import { installContentCatalog } from '../data/heroes';
 
 const CATALOG_EVENTS = new Set([
   'hero_select_start', 'hero_select_waiting', 'hero_select_monarch_picked',
-  'hero_select_result', 'game_start',
+  'hero_select_result', 'game_start', 'game_resume',
 ]);
-const MATCH_DATA_EVENTS = new Set(['game_event', 'prompt', 'prompt_closed', 'game_over']);
+const MATCH_DATA_EVENTS = new Set(['game_event', 'prompt', 'prompt_closed', 'game_over', 'game_resume_state']);
 
 /** 客户端等级进度计算（与服务器 AccountManager 一致） */
 function buildCumulative(): { level: number; totalExp: number }[] {
@@ -112,7 +112,7 @@ class SocketManager {
       'room_update', 'error_msg', 'reconnected',
       'hero_select_start', 'hero_select_result',
       'hero_select_waiting', 'hero_select_monarch_picked',
-      'game_start', 'game_event', 'game_over',
+      'game_start', 'game_resume', 'game_resume_state', 'game_event', 'game_over', 'session_replaced',
       'chat_message',
       'prompt', 'prompt_closed',  // RemotePlayerDriver请求与结束通知
     ];
@@ -129,7 +129,7 @@ class SocketManager {
             installContentCatalog(data.contentCatalog);
             // Selection previews may be valid after a rejected match, but only a validated
             // game_start permits live match events and player prompts again.
-            if (event === 'game_start') this.contentBlocked = false;
+            if (event === 'game_start' || event === 'game_resume') this.contentBlocked = false;
           } catch {
             this.contentBlocked = true;
             this.emitLocal('__content_error', { reason: '角色资料版本不匹配，请返回房间重新进入。' });
@@ -257,6 +257,15 @@ class SocketManager {
   /** 发送 prompt 响应 */
   respond(requestId: string, result: any): void {
     this.emit('prompt_response', { requestId, result });
+  }
+
+  /** Another tab owns this saved session; stop this connection without deleting its shared token. */
+  releaseReplacedSession(): void {
+    this._token = null;
+    this._account = null;
+    this._isConnected = false;
+    this.socket?.disconnect();
+    this.contentBlocked = true;
   }
 
   /** 内部事件触发 */

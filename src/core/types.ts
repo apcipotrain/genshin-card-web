@@ -158,11 +158,13 @@ export interface IPlayerDriver {
   /** 由 AI 代做决策的驱动 */
   readonly isAutomated?: boolean;
 
-  /** 出牌阶段：手牌索引，-1 结束出牌，-2 丈八蛇矛，-3 请求发动主动技能。 */
+  /** 出牌阶段：手牌索引，-1 结束出牌，-2 丈八蛇矛，-3 主动技能，-4 授权共享手牌请求。 */
   promptPlayCard(state: PlayerState, context: GameContextSnapshot): Promise<number>;
 
   /** 读取并清除本次出牌选择中的主动技能请求，由对局控制器校验后执行。 */
   takeActiveSkillRequest?(): string | null;
+  /** 读取并清除共享牌 ID；规则层重新校验当前契约与实体牌归属。 */
+  takeSharedHandCardRequest?(): number | null;
 
   /** 获取手牌中排除指定牌ID后的最高优先级牌索引（用于跳过失败牌），-1 表示无其他牌可出 */
   getNextBestCardIndex?(state: PlayerState, context: GameContextSnapshot, excludeIds: Set<number>): number;

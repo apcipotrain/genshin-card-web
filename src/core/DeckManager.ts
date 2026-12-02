@@ -12,6 +12,9 @@ export class DeckManager {
   public discardPile: Card[] = [];
   private cardTemplates: Card[] = [];
   private eventBus: EventBus;
+  /** Match rules may redirect a physical discard to an eligible recipient. */
+  public beforeDiscard: ((card: Card, owner?: PlayerState) => boolean) | null = null;
+  private restoredEquipment = new WeakSet<Card>();
 
   constructor(eventBus: EventBus) {
     this.eventBus = eventBus;
@@ -95,10 +98,26 @@ export class DeckManager {
     return cards;
   }
 
-  /** 卡牌进入弃牌堆（全场唯一入口，拒绝虚拟牌） */
-  sendToDiscard(card: Card, cause?: 'equipment-replaced'): void {
-    if (!card || card.isVirtual) return;
-    const sourcePlayerId = (card.cardSource as any)?.id ?? undefined;
+  /** Material-backed equipment restores its physical card once when leaving a slot. */
+  restoreEquipmentMaterial(card: Card, cause?: 'equipment-replaced', owner?: PlayerState): boolean {
+    if (!card?.isVirtual) return false;
+    if (this.restoredEquipment.has(card)) return true;
+    const original = (card as Card & { _originalCard?: Card })._originalCard;
+    if (!original || original === card || original.isVirtual) return false;
+    this.restoredEquipment.add(card);
+    delete (card as Card & { _originalCard?: Card })._originalCard;
+    this.sendToDiscard(original, cause, owner ?? card.cardSource ?? undefined);
+    return true;
+  }
+
+  /** 卡牌进入弃牌堆；规则可接管实体牌，虚拟装备先还原材料。 */
+  sendToDiscard(card: Card, cause?: 'equipment-replaced', owner?: PlayerState): void {
+    if (!card) return;
+    if (card.isVirtual) { this.restoreEquipmentMaterial(card, cause, owner); return; }
+    if (this.discardPile.includes(card)) return;
+    const resolvedOwner = owner ?? card.cardSource ?? undefined;
+    if (this.beforeDiscard?.(card, resolvedOwner) === true) return;
+    const sourcePlayerId = resolvedOwner?.id;
     card.cardSource = null;
     this.discardPile.push(card);
     this.eventBus.emit(GameEvent.CardDiscarded, {

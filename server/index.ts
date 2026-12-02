@@ -86,6 +86,24 @@ const heroSelectState = new Map<string, {
 // Selection finishes before account I/O creates a GameHost. Keep that transition exclusive.
 const startingRooms = new Set<string>();
 const loadingRoomCatalogs = new Set<string>();
+const abandonedRoomTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+function retainDisconnectedRoom(roomId: string, host: GameHost): void {
+  if (abandonedRoomTimers.has(roomId)) return;
+  const timer = setTimeout(() => {
+    abandonedRoomTimers.delete(roomId);
+    if (gameHosts.get(roomId) !== host || host.hasAnyHumanPlayer()) return;
+    host.abort(); gameHosts.delete(roomId); roomManager.deleteRoom(roomId); heroSelectState.delete(roomId);
+  }, GameHost.RECONNECT_GRACE_MS);
+  timer.unref();
+  abandonedRoomTimers.set(roomId, timer);
+}
+
+function cancelRoomExpiry(roomId: string): void {
+  const timer = abandonedRoomTimers.get(roomId);
+  if (timer) clearTimeout(timer);
+  abandonedRoomTimers.delete(roomId);
+}
 
 function catalogPayload(catalog: ContentCatalog) {
   return { contentVersion: catalog.version, contentCatalog: catalog };
@@ -94,26 +112,43 @@ function catalogPayload(catalog: ContentCatalog) {
 /** Keep room membership and the running match's online-player list in sync. */
 function releaseGamePlayer(roomId: string, socketId: string): void {
   const host = gameHosts.get(roomId);
-  host?.handleDisconnect(socketId);
-  if (host && !host.hasAnyHumanPlayer()) {
+  host?.handleDisconnect(socketId, true);
+  if (host && !host.hasAnyHumanPlayer() && !host.hasReconnectableHumanPlayer()) {
+    cancelRoomExpiry(roomId);
     host.abort();
     gameHosts.delete(roomId);
     roomManager.deleteRoom(roomId);
     heroSelectState.delete(roomId);
   } else if (!roomManager.getRoom(roomId)) {
     heroSelectState.delete(roomId);
+  } else if (host && !host.hasAnyHumanPlayer()) {
+    retainDisconnectedRoom(roomId, host);
   }
 }
 
 // ==================== Socket.IO 事件处理 ====================
 
 io.on('connection', (socket) => {
+  const bindSession = (token: string) => {
+    const oldId = tokenToSocket.get(token);
+    if (oldId && oldId !== socket.id) {
+      const previous = io.sockets.sockets.get(oldId);
+      socketToToken.delete(oldId);
+      socketToRoom.delete(oldId);
+      previous?.emit('session_replaced', { reason: '账号已在另一个连接恢复对局' });
+      previous?.disconnect(true);
+    }
+    tokenToSocket.set(token, socket.id);
+    socketToToken.set(socket.id, token);
+  };
   // Account I/O is asynchronous: serialize state-changing requests per connection.
   let accountQueue = Promise.resolve();
   const onAsync = (event: string, handler: (...args: any[]) => Promise<void>, errorEvent = 'error_msg') => {
     socket.on(event, (...args: any[]) => {
       accountQueue = accountQueue.then(async () => {
         if (!socket.connected) return;
+        const token = socketToToken.get(socket.id);
+        if (token && tokenToSocket.get(token) !== socket.id) return;
         await handler(...args);
       }).catch(() => {
         console.error(`[Server] ${event}: 账号服务请求失败`);
@@ -165,8 +200,8 @@ io.on('connection', (socket) => {
     const account = await accountManager.validateToken(data?.token);
     if (!socket.connected) return;
     if (account) {
-      tokenToSocket.set(data.token, socket.id);
-      socketToToken.set(socket.id, data.token);
+      bindSession(data.token);
+      socket.emit('logged_in', { account, token: data.token });
 
       // 检查是否在原位的房间中（重连）
       const found = roomManager.findPlayer(data.token);
@@ -174,16 +209,21 @@ io.on('connection', (socket) => {
         const hasActiveGame = gameHosts.has(found.roomId);
         const roomCatalog = gameHosts.get(found.roomId)?.contentCatalog ?? heroSelectState.get(found.roomId)?.catalog;
 
-        // 仅恢复房间等待状态（不自动恢复游戏中的 RemotePlayerDriver）
-        // 避免用户刷新页面后被自动拉回旧对局导致新对局异常
         roomManager.reconnect(data.token);
         socketToRoom.set(socket.id, found.roomId);
         socket.join(found.roomId);
 
-        // 如果游戏已开始，暂不恢复 RemotePlayerDriver（防止旧对局事件泄露）
-        // 改为通知客户端存在可恢复的游戏，由客户端决定是否恢复
-
-        socket.emit('reconnected', {
+        const host = gameHosts.get(found.roomId);
+        const resume = host?.handleReconnect(data.token, socket);
+        if (resume) {
+          cancelRoomExpiry(found.roomId);
+          socket.emit('game_resume', resume);
+        } else if (hasActiveGame) {
+          roomManager.leaveRoom(data.token);
+          socketToRoom.delete(socket.id);
+          socket.leave(found.roomId);
+          socket.emit('error_msg', { reason: '原对局恢复窗口已结束，请重新加入房间。' });
+        } else socket.emit('reconnected', {
           ...(roomCatalog ? catalogPayload(roomCatalog) : {}),
           roomId: found.roomId,
           room: roomManager.getPublicRoom(found.roomId),
@@ -197,10 +237,17 @@ io.on('connection', (socket) => {
         });
       }
 
-      socket.emit('logged_in', { account, token: data.token });
     } else {
       socket.emit('auth_failed', { reason: 'token无效' });
     }
+  });
+
+  socket.on('resume_game_ready', (data: { roomId?: string; resumeId?: string }) => {
+    const token = socketToToken.get(socket.id);
+    if (!token || tokenToSocket.get(token) !== socket.id) return;
+    const found = roomManager.findPlayer(token);
+    if (!found || found.roomId !== data?.roomId || typeof data.resumeId !== 'string') return;
+    gameHosts.get(found.roomId)?.resumeReady(socket.id, data.resumeId);
   });
 
   onAsync('logout', async () => {
@@ -754,14 +801,9 @@ io.on('connection', (socket) => {
       const host = gameHosts.get(roomId);
       if (host) {
         host.handleDisconnect(socket.id);
-        // 如果所有人类玩家都已离开，结束游戏并清理房间
+        // Keep the last player's room alive for the same recovery window as its driver.
         if (!host.hasAnyHumanPlayer()) {
-          console.log(`[Server] 房间 ${roomId} 所有人类玩家已离开，结束游戏`);
-          host.abort();
-          gameHosts.delete(roomId);
-          roomManager.deleteRoom(roomId);
-          io.to(roomId).emit('game_over', { roomId, winner: 'aborted' });
-          return;
+          retainDisconnectedRoom(roomId, host);
         }
       }
 
@@ -775,6 +817,10 @@ io.on('connection', (socket) => {
         room: roomManager.getPublicRoom(roomId),
       });
     }
+    const token = socketToToken.get(socket.id);
+    if (token && tokenToSocket.get(token) === socket.id) tokenToSocket.delete(token);
+    socketToToken.delete(socket.id);
+    socketToRoom.delete(socket.id);
   });
 });
 

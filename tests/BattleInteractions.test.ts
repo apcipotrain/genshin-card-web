@@ -192,7 +192,7 @@ test('own-play progress follows the server deadline and clears before a response
 });
 
 test('server expiry closes the matching prompt and stale replies do not reopen it', async t => {
-  t.mock.timers.enable({ apis: ['setTimeout'] });
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1000 });
   const socket = new EventEmitter();
   let prompt: any; const closed: string[] = [];
   socket.on('prompt', value => { prompt = value; });

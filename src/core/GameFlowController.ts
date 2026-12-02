@@ -74,6 +74,8 @@ export interface GameFlowController {
     checkCitlaliShamanResult: (actualSuit: string) => void;
     checkCitlaliObsidian: (judgeResult: Card, judgeTarget: PlayerState, ctx: GameContextSnapshot) => Promise<boolean>;
     getData: (playerId: number) => any;
+    getEffectiveCardNumber?: (owner: PlayerState | undefined, card: Card) => number;
+    reportEffectiveCardNumber?: (owner: PlayerState, card: Card, reason: string) => number;
     resetTurnFlags: (playerId: number) => void;
   } | null;
   roundCount: number;
@@ -96,7 +98,7 @@ export interface GameFlowController {
   checkTurnInterrupt(player: PlayerState, phaseName: string): boolean;
   judgingPhase(player: PlayerState): Promise<void>;
   executeSingleCardJudge(kit: Card, player: PlayerState, indexInZone: number, judgeIndex?: number, totalJudge?: number): Promise<void>;
-  checkJudgeEffect(kitName: string, judgeResult: Card): boolean;
+  checkJudgeEffect(kitName: string, judgeResult: Card, player?: PlayerState): boolean;
   executeObsidianDuel(judgeTarget: PlayerState): Promise<void>;
   applyKitEffect(kitName: string, player: PlayerState): Promise<void>;
   passLightning(lightning: Card, current: PlayerState): void;

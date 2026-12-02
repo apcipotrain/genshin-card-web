@@ -356,6 +356,12 @@ test('target plans preserve delayed-trick, horse and transformation restrictions
 for (const heroId of ['albedo', 'kaeya']) {
   test(`${heroId === 'kaeya' ? 'Cavalry' : 'Fang Tian'} preview and execution keep selected targets and stop optional choices`, async () => {
     const game = targetingGame(heroId);
+    const confirmations: string[] = [];
+    game.skills.drivers.get(game.source.id)!.promptYesNo = async question => {
+      confirmations.push(question);
+      assert.match(question, /骑队/);
+      return true;
+    };
     const slash = game.card('杀');
     game.source.handCards = [slash];
     game.source.equipZone[EquipmentType.Weapon] = game.card('方天画戟');
@@ -364,10 +370,12 @@ for (const heroId of ['albedo', 'kaeya']) {
     assert.equal(plan.steps.length, heroId === 'kaeya' ? 4 : 3);
     assert.equal(plan.steps[0].optional, false);
     assert.equal(plan.steps[1].optional, true);
+    assert.deepEqual(confirmations, [], 'previewing legal targets must not activate an optional skill');
     game.source.handCards = [];
     game.replies.push(2, 4, null);
 
     assert.equal(await game.effects.handleActivePlay(slash, game.source), true);
+    assert.equal(confirmations.length, heroId === 'kaeya' ? 1 : 0);
     assert.deepEqual(game.prompts.map(prompt => prompt.reason), plan.steps.slice(0, 3).map(step => step.reason));
     assert.equal(game.players[1].hp, 5);
     assert.equal(game.players[2].hp, heroId === 'kaeya' ? 3 : 4);

@@ -30,7 +30,7 @@ export interface DamageSystem {
     onPlayerDeath: (deadPlayer: PlayerState) => void;
     onLeaderProtect: (player: PlayerState, damage: number) => number;
     onHolyFireDamage: (source: PlayerState) => void;
-    onKinichAjaw: (source: PlayerState, target: PlayerState) => void;
+    onKinichAjaw: (source: PlayerState, target: PlayerState) => Promise<void>;
     getFireDamageBonus: (source: PlayerState) => number;
     onJadeProtect: (player: PlayerState, damage: number) => number;
     onDehyaMercenaryProtect: (target: PlayerState, damage: number) => Promise<{ protect: boolean; damage: number }>;
