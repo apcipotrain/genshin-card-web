@@ -103,7 +103,7 @@ test('a local driver cannot reset a remote 10-second deadline to 15 or 30 second
   t.mock.timers.enable({ apis: ['setInterval'] });
   let now = 0;
   const page = new GamePage() as any;
-  page.mode = 'pvp'; page.pvpRequestId = 'request-one';
+  page.mode = 'pvp'; page.pvpOnline = true; page.pvpRequestId = 'request-one';
   page.countdownClock = new GameClock(() => now);
   page.pvpCountdownBarEl = { style: {} };
   page.pvpCountdownFillEl = { style: {}, classList: { toggle() {} } };
@@ -128,7 +128,7 @@ test('own-play progress follows the server deadline and clears before a response
   t.mock.timers.enable({ apis: ['setInterval'] });
   let now = 0;
   const page = new GamePage() as any;
-  page.mode = 'pvp'; page.pvpRequestId = 'play-request';
+  page.mode = 'pvp'; page.pvpOnline = true; page.pvpRequestId = 'play-request';
   page.countdownClock = new GameClock(() => now);
   page.pvpCountdownBarEl = { style: {} };
   page.pvpCountdownFillEl = { style: {}, classList: { toggle() {} } };

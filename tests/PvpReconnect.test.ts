@@ -72,12 +72,12 @@ test('offline requests expire once at the old deadline and are never replayed af
   } finally { driver.dispose(); }
 });
 
-async function hostFixture() {
+async function hostFixture(pve = false) {
   const oldSocket = new Socket('host-old');
   const sockets = new Map<string, Socket>([[oldSocket.id, oldSocket]]);
   const io = { sockets: { sockets }, to: (id: string) => ({ emit: (event: string, data: any) => sockets.get(id)?.emit(event, data) }) };
   const slots = ['furina', 'kaeya'].map((heroId, index) => ({ heroId, index, token: index === 0 ? 'verified-session' : null }));
-  const host = new GameHost('recover-room', io as any, slots as any, 1, new Map(), new Map([['verified-session', oldSocket.id]]), undefined, getContentCatalog());
+  const host = new GameHost('recover-room', io as any, slots as any, 1, new Map(), new Map([['verified-session', oldSocket.id]]), undefined, getContentCatalog(), pve ? { matchId: 'recover-room', chapterId: 'mondstadt', levelId: 1, level: { ...getContentCatalog().chapters[0].levels[0], allyCount: 1, enemyCount: 1 }, turnOrder: [0, 1] } : undefined);
   await host.initGame([]);
   const core = host as any;
   core.gameStarted = true;
@@ -231,4 +231,21 @@ test('a replaced browser connection stops sending while preserving the saved ses
     (socketManager as any).socket = null;
     Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, value: priorStorage });
   }
+});
+
+
+test('PVE host wires active magic effects and can resume the final board during settlement', async () => {
+  const g = await hostFixture(true);
+  try {
+    assert.equal(g.core.skillManager.cardEffectManager, g.core.cardEffectManager);
+    g.core.flowController.gameOverWinner = '友方阵营';
+    const next = new Socket('settlement-socket'); g.sockets.set(next.id, next);
+    assert.equal(g.host.handleReconnect('verified-session', next as any), null);
+    assert.equal(g.host.handleReconnect('wrong-session', next as any, true), null);
+    const snapshot = g.host.handleReconnect('verified-session', next as any, true);
+    assert.equal(snapshot.mode, 'pve');
+    assert.equal(snapshot.pve.levelId, 1);
+    assert.equal(snapshot.yourPlayerId, 0);
+    assert.equal(g.host.resumeReady(next.id, snapshot.resumeId), true);
+  } finally { g.host.abort(); }
 });

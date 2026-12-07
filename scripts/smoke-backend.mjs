@@ -5,6 +5,7 @@ import { io } from 'socket.io-client';
 // Use a disposable database: this creates an account and exercises both live services.
 const base = (process.env.ACCOUNT_API_URL || 'http://127.0.0.1:8080').replace(/\/$/, '');
 const game = process.env.GAME_SERVER_URL || 'http://127.0.0.1:3457';
+const serviceKey = process.env.GAME_SERVICE_KEY;
 const sockets = [];
 const timeout = 10000;
 async function http(path, { token, key, method = 'GET', body } = {}) {
@@ -37,6 +38,7 @@ function assertPublicRoom(room, expectedHumans) {
   assert.ok(room.slots.every(slot => typeof slot.occupied === 'boolean' && !Object.hasOwn(slot, 'token')));
 }
 try {
+  assert.ok(serviceKey, 'GAME_SERVICE_KEY is required to prepare trusted settlement fixtures. Use disposable test services.');
   assert.equal((await http('/api/health')).data.status, 'ok');
   assert.equal((await http('/api/account')).status, 401);
   const socket = await connect();
@@ -52,15 +54,33 @@ try {
   assert.equal(profile.account.nickname, 'SmokeTester');
   assert.equal((await socket.timeout(timeout).emitWithAck('save_settings', { bgmVolume: 40 })).success, true);
   assert.equal((await socket.timeout(timeout).emitWithAck('save_settings', { aiDelay: 200 })).success, true);
-  assert.equal((await socket.timeout(timeout).emitWithAck('save_pve_stars', { stars: { 1: 3 } })).success, true);
-  assert.equal((await socket.timeout(timeout).emitWithAck('save_pve_stars', { stars: { 1: 1, 2: 2 } })).success, true);
+  assert.equal((await http('/api/account/pve-stars', { method: 'PUT', token, body: { stars: { 1: 3 } } })).status, 403);
+  assert.equal((await socket.timeout(timeout).emitWithAck('save_pve_stars', { stars: { 1: 3 } })).success, false);
+  assert.equal((await socket.timeout(timeout).emitWithAck('save_pve_stars', { stars: { 1: 1, 2: 2 } })).success, false);
   assert.equal((await socket.timeout(timeout).emitWithAck('save_pve_stars', { stars: { 1: 4 } })).success, false);
-  const reward = await socket.timeout(timeout).emitWithAck('add_exp', { totalExp: 20 });
-  assert.equal(reward.success, true); assert.equal(reward.totalExp, 20);
+  assert.equal((await socket.timeout(timeout).emitWithAck('add_exp', { totalExp: 20 })).success, false);
+  const unchanged = (await http('/api/account', { token })).data.account;
+  assert.equal(unchanged.exp, 0); assert.deepEqual(unchanged.pveStars, {});
+  const catalog = (await http('/api/content/catalog')).data;
+  const levels = catalog.chapters.filter(chapter => !chapter.placeholder).flatMap(chapter => chapter.levels);
+  const firstLevel = levels.find(level => level.id === 1);
+  const secondLevel = levels.find(level => level.id === 2);
+  assert.ok(firstLevel && secondLevel, 'The fixture catalog must contain official levels 1 and 2');
+  const pvePath = `/internal/accounts/${encodeURIComponent(session.account.id)}/pve-result`;
+  const fixture = { operationId: `smoke-pve-${randomUUID()}`, amount: 20, levelId: firstLevel.id, contentVersion: catalog.version, stars: 3 };
+  assert.equal((await http(pvePath, { method: 'POST', token, body: fixture })).status, 403);
+  const options = { method: 'POST', key: serviceKey, body: fixture };
+  const reward = await http(pvePath, options);
+  assert.equal(reward.status, 200); assert.equal(reward.data.totalExp, 20);
+  assert.deepEqual((await http(pvePath, options)).data, reward.data);
+  for (const [levelId, stars] of [[firstLevel.id, 1], [secondLevel.id, 2]]) {
+    assert.equal((await http(pvePath, { method: 'POST', key: serviceKey,
+      body: { ...fixture, operationId: `smoke-pve-${randomUUID()}`, amount: 0, levelId, stars } })).status, 200);
+  }
   const stored = (await http('/api/account', { token })).data.account;
   assert.equal(stored.nickname, 'SmokeTester'); assert.equal(stored.settings.bgmVolume, 40);
   assert.equal(stored.settings.aiDelay, 200); assert.equal(stored.pveStars['1'], 3); assert.equal(stored.pveStars['2'], 2);
-  console.log('PASS: signup, profile, merged settings, monotonic stars and PVE reward');
+  console.log('PASS: signup, profile, merged settings, rejected browser rewards and trusted idempotent PVE settlement');
   const roomPassword = `SmokeRoom-${randomUUID()}`;
   const created = await event(socket, 'create_room', { roomName: 'SmokeRoom', password: roomPassword }, 'room_created');
   assert.ok(created.roomId && created.isHost);
@@ -80,15 +100,15 @@ try {
   const path = `/internal/accounts/${encodeURIComponent(session.account.id)}/pvp-result`;
   const body = { amount: 50, role: 'Rebel', won: true, operationId: `smoke-${randomUUID()}` };
   assert.ok([401, 403].includes((await http(path, { method: 'POST', body })).status));
-  if (process.env.GAME_SERVICE_KEY) {
-    const options = { method: 'POST', key: process.env.GAME_SERVICE_KEY, body };
+  {
+    const options = { method: 'POST', key: serviceKey, body };
     const first = await http(path, options); const replay = await http(path, options);
     assert.equal(first.status, 200); assert.equal(first.data.totalExp, 70); assert.deepEqual(replay.data, first.data);
     const after = (await http('/api/account', { token })).data.account;
     assert.equal(after.exp, 70); assert.equal(after.stats.totalGames, 1); assert.equal(after.stats.totalWins, 1);
     assert.equal(after.stats.rebel.games, 1);
     console.log('PASS: protected PVP settlement, idempotency and statistics');
-  } else console.log('SKIP: authorized PVP settlement (GAME_SERVICE_KEY is not set)');
+  }
   // Exercise the actual game startup path, including Java account reads for both slots.
   const peer = await connect();
   const peerLogin = wait(peer, 'logged_in');

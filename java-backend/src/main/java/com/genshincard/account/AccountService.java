@@ -21,6 +21,7 @@ class AccountService {
     private final AccountRepository repository;
     private final JsonMapper json;
     private final AccountProfileCache profileCache;
+    private final ContentCatalogService contentCatalog;
     private final String gameServiceKey;
     private final Duration sessionTtl;
     private final BCryptPasswordEncoder passwords = new BCryptPasswordEncoder(12);
@@ -28,7 +29,7 @@ class AccountService {
     private static final Set<String> ROLES = Set.of("Monarch", "Minister", "Rebel", "Traitor");
     private static final String PREHASHED_BCRYPT = "{bcrypt-sha256}";
 
-    AccountService(AccountRepository repository, JsonMapper json, AccountProfileCache profileCache,
+    AccountService(AccountRepository repository, JsonMapper json, AccountProfileCache profileCache, ContentCatalogService contentCatalog,
                    @Value("${app.game-service-key}") String gameServiceKey,
                    @Value("${app.session-ttl}") Duration sessionTtl) {
         if (gameServiceKey == null || gameServiceKey.isBlank()) throw new IllegalStateException("GAME_SERVICE_KEY 必须设置；请使用项目启动脚本");
@@ -36,6 +37,7 @@ class AccountService {
         this.repository = repository;
         this.json = json;
         this.profileCache = profileCache;
+        this.contentCatalog = contentCatalog;
         this.gameServiceKey = gameServiceKey;
         this.sessionTtl = sessionTtl;
     }
@@ -137,19 +139,6 @@ class AccountService {
         evictProfileAfterCommit(account.id());
     }
 
-    @Transactional
-    public void saveStars(String authorization, Map<String, Integer> stars) {
-        if (stars == null || stars.size() > 1000) throw new ApiException(400, "星级数据无效");
-        for (var entry : stars.entrySet()) {
-            if (!entry.getKey().matches("[1-9][0-9]{0,5}") || entry.getValue() == null || entry.getValue() < 0 || entry.getValue() > 3)
-                throw new ApiException(400, "关卡星级应为0至3的整数");
-        }
-        AccountData account = authenticated(authorization, true);
-        stars.forEach((level, value) -> account.pveStars().merge(level, value, Math::max));
-        repository.update(account);
-        evictProfileAfterCommit(account.id());
-    }
-
     public void requireGameService(String supplied) {
         if (supplied == null || !MessageDigest.isEqual(supplied.getBytes(StandardCharsets.UTF_8), gameServiceKey.getBytes(StandardCharsets.UTF_8)))
             throw new ApiException(403, "游戏服务认证失败");
@@ -179,6 +168,41 @@ class AccountService {
         repository.update(changed);
         Map<String, Object> result = Map.of("success", true, "oldLevel", oldLevel, "newLevel", newLevel,
                 "totalExp", changed.exp(), "leveledUp", newLevel > oldLevel);
+        repository.rememberOperation(accountId, operationId, requestHash, result);
+        evictProfileAfterCommit(accountId);
+        return result;
+    }
+
+    /** Only the authoritative game service submits this command; clients cannot award stars. */
+    @Transactional
+    public Map<String, Object> settlePve(String accountId, int amount, String operationId,
+                                       int levelId, String contentVersion, int stars) {
+        if (operationId == null || !operationId.matches("[A-Za-z0-9_.:-]{1,128}")) throw new ApiException(400, "结算操作编号无效");
+        if (amount < 0 || amount > 100000) throw new ApiException(400, "经验值应为0至100000的整数");
+        if (levelId < 1 || stars < 0 || stars > 3) throw new ApiException(400, "关卡或星级无效");
+        if (contentVersion == null || !contentVersion.matches("[a-f0-9]{64}")) throw new ApiException(400, "对局内容版本无效");
+        AccountData account = repository.findById(accountId, true);
+        if (account == null) throw new ApiException(404, "账号不存在");
+        String requestHash = sha256("pve:" + amount + ":" + levelId + ":" + contentVersion + ":" + stars);
+        Map<String, Object> previous = repository.previousOperation(accountId, operationId, requestHash);
+        if (previous != null) return previous;
+
+        // A live match is pinned to its own published snapshot, even after newer content exists.
+        ContentCatalog catalog = contentCatalog.version(contentVersion);
+        if (catalog.schemaVersion() != 3 || catalog.chapters() == null)
+            throw new ApiException(400, "对局内容版本不支持PVE结算");
+        boolean validLevel = catalog.chapters().stream().filter(chapter -> !chapter.placeholder())
+                .flatMap(chapter -> chapter.levels().stream()).anyMatch(level -> level.id() == levelId);
+        if (!validLevel) throw new ApiException(400, "关卡不属于本局已发布内容");
+
+        int oldLevel = LevelProgress.of(account.exp()).level();
+        AccountData changed = account.withExp(Math.min(LevelProgress.MAX_EXP, account.exp() + amount));
+        if (stars > 0) changed.pveStars().merge(Integer.toString(levelId), stars, Math::max);
+        int newLevel = LevelProgress.of(changed.exp()).level();
+        repository.update(changed);
+        Map<String, Object> result = Map.of("success", true, "oldLevel", oldLevel, "newLevel", newLevel,
+                "totalExp", changed.exp(), "leveledUp", newLevel > oldLevel,
+                "pveStars", new LinkedHashMap<>(changed.pveStars()));
         repository.rememberOperation(accountId, operationId, requestHash, result);
         evictProfileAfterCommit(accountId);
         return result;

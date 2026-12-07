@@ -1,38 +1,21 @@
 // PVE configuration is read from the same published database snapshot as heroes and skills.
 import { CHAPTERS, getGods, getNonGods, type ContentCatalog } from './heroes';
-import { socketManager } from '../network/SocketManager';
 import type { PVEChapter, PVELevel } from './ContentTypes';
 export type { PVEChapter, PVELevel } from './ContentTypes';
 export { CHAPTERS } from './heroes';
 
-// Player progress remains separate from the content catalog and keyed by stable level ID.
-const STARS_LOCAL_KEY = 'genshin_card_pve_stars';
+// Display only the signed-in account's server-confirmed progress. Browser history
+// must never unlock another account's chapters or overwrite authoritative stars.
 let _pveStars: Record<number, number> = {};
-try {
-  const raw = localStorage.getItem(STARS_LOCAL_KEY);
-  if (raw) _pveStars = JSON.parse(raw);
-} catch {}
 
 export function syncPVEStarsFromServer(stars: Record<number, number>): void {
-  if (!stars || Object.keys(stars).length === 0) return;
-  for (const [key, val] of Object.entries(stars)) {
-    const k = Number(key);
-    const current = _pveStars[k] || 0;
-    if (val > current) _pveStars[k] = val;
-  }
-  try { localStorage.setItem(STARS_LOCAL_KEY, JSON.stringify(_pveStars)); } catch {}
-}
-
-export function getPVEStarRecords(): Record<number, number> { return _pveStars; }
-
-export function savePVEStar(levelId: number, stars: number): void {
-  if (stars > (_pveStars[levelId] || 0)) {
-    _pveStars[levelId] = stars;
-    try { localStorage.setItem(STARS_LOCAL_KEY, JSON.stringify(_pveStars)); } catch {}
-    if (socketManager.isConnected) socketManager.emitWithAck?.('save_pve_stars', { stars: _pveStars }).catch(() => {});
-    else socketManager.emit('save_pve_stars', { stars: _pveStars });
+  _pveStars = {};
+  for (const [key, value] of Object.entries(stars ?? {})) {
+    if (Number.isSafeInteger(Number(key)) && Number(key) > 0 && Number.isInteger(value) && value >= 1 && value <= 3) _pveStars[Number(key)] = value;
   }
 }
+
+export function getPVEStarRecords(): Record<number, number> { return { ..._pveStars }; }
 
 export function getChapterById(id: string, catalog?: ContentCatalog): PVEChapter | undefined {
   return (catalog?.chapters ?? CHAPTERS).find(chapter => chapter.id === id);

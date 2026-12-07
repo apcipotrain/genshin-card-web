@@ -4,7 +4,7 @@ import {
   getContentCatalog, installContentCatalog, validateContentCatalog, getHeroById, type ContentCatalog,
 } from '../src/data/heroes';
 import {
-  CHAPTERS, getChapterById, getChapterForLevel, getLevelById, getChapterStars, getPVEStarRecords,
+  CHAPTERS, getChapterById, getChapterForLevel, getLevelById, getChapterStars, syncPVEStarsFromServer, getPVEStarRecords,
   getCandidateHeroes, getCandidatePool, getTotalPlayers, isChapterUnlocked,
 } from '../src/data/PVELevels';
 
@@ -63,9 +63,7 @@ test('published chapter requirements govern unlocks while account stars remain s
   const records = getPVEStarRecords();
   const savedStars = { ...records };
   try {
-    for (const key of Object.keys(records)) delete records[Number(key)];
-    records[1] = 3;
-    records[10] = 2;
+    syncPVEStarsFromServer({ 1: 3, 10: 2 });
     const updated = draft();
     updated.version = 'chapter-unlock-configuration';
     updated.chapters[1].requiredStars = 3;
@@ -77,14 +75,13 @@ test('published chapter requirements govern unlocks while account stars remain s
     assert.equal(isChapterUnlocked(getChapterById('sumeru', newer)!, 60, newer), false, 'placeholder chapters remain closed');
     assert.equal(getChapterStars('mondstadt', newer), 3);
     assert.equal(getChapterStars('liyue', newer), 2);
-    assert.equal(getPVEStarRecords(), records);
-    assert.deepEqual(records, { 1: 3, 10: 2 });
+    assert.notEqual(getPVEStarRecords(), records);
+    assert.deepEqual(getPVEStarRecords(), { 1: 3, 10: 2 });
     assert.ok(!Object.hasOwn(newer, 'pveStars'));
     assert.ok(newer.chapters.every(chapter => !Object.hasOwn(chapter, 'stars')));
   } finally {
     installContentCatalog(installed);
-    for (const key of Object.keys(records)) delete records[Number(key)];
-    Object.assign(records, savedStars);
+    syncPVEStarsFromServer(savedStars);
   }
 });
 

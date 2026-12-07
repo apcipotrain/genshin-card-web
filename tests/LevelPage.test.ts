@@ -96,54 +96,49 @@ test('database enemy seat IDs resolve to the enemy when the ally uses the same h
   page.session.dispose();
 });
 
-test('PVE entry loads newly published levels before selection and rejects stale chapter routes or locked levels', async t => {
-  const original = getContentCatalog();
-  const account = socketManager.account;
-  const newer = structuredClone(original);
-  newer.version = 'published-new-level';
-  newer.chapters[0].levels.push({
-    ...structuredClone(newer.chapters[0].levels[0]), id: 36, name: '数据库新增关卡',
-    enemyCount: 2, enemyHeroes: ['kaeya', 'diluc'], bannedHeroes: ['kaeya', 'diluc'],
-    turnOrder: ['diluc', 'main', 'ally1', 'ally2', 'kaeya'],
-  });
-  const previousDocument = Object.getOwnPropertyDescriptor(globalThis, 'document');
-  const makeElement = () => ({ children: [] as any[], textContent: '', append(...items: any[]) { this.children.push(...items); }, addEventListener() {} });
-  Object.defineProperty(globalThis, 'document', { configurable: true, value: { createElement: makeElement } });
-  t.mock.method(globalThis, 'fetch', async () => Response.json(newer));
+test('PVE preparation asks the server and ignores late failures after leaving', async t => {
   const page = Object.create(GamePage.prototype) as any;
   page.session = new GameSession();
-  page.heroSelectEl = { hidden: true, replaceChildren() {}, append() {} };
-  page.contentCatalog = original;
-  page.chapterId = 'mondstadt';
   page.levelId = 36;
-  let selections = 0;
-  page.showPVEHeroSelect = () => { selections++; };
+  page.gameStarted = false;
+  page.renderPVPSelectionStatus = () => {};
+  const errors: string[] = [];
+  page.showPVESelectionError = (reason: string) => errors.push(reason);
+  let finish!: (value: any) => void;
+  const send = t.mock.method(socketManager, 'emitWithAck', async () => new Promise(resolve => { finish = resolve; }));
+  const pending = page.loadPVEContent(page.session);
+  assert.equal(send.mock.calls[0].arguments[0], 'pve_prepare');
+  assert.equal(send.mock.calls[0].arguments[1].levelId, 36);
+  finish({ success: false, reason: 'locked by server' });
+  await pending;
+  assert.deepEqual(errors, ['locked by server']);
+  const late = page.loadPVEContent(page.session);
+  page.session.dispose();
+  finish({ success: false, reason: 'late error' });
+  await late;
+  assert.deepEqual(errors, ['locked by server']);
+});
+
+test('PVE selection renders only server candidates and pins its catalog', () => {
+  const original = getContentCatalog();
+  const published = structuredClone(original);
+  published.version = 'server-pinned-pve';
+  published.chapters[0].levels[0].name = 'published level';
+  const page = Object.create(GamePage.prototype) as any;
+  page.mode = 'pve'; page.session = new GameSession(); page.gameStarted = false;
+  page.roomId = ''; page.heroSelectEl = { hidden: true };
+  let pool: string[] = [];
+  page.showPVEPickStep = (candidates: string[]) => { pool = candidates; };
   try {
-    socketManager.setAccount(null); // Default level 1 can enter the first chapter.
-    await page.loadPVEContent(page.session);
-    assert.equal(selections, 1);
-    assert.equal(page.pveLevel.id, 36);
-    assert.equal(page.pveLevel.enemyCount, 2);
-    assert.deepEqual(page.pveLevel.turnOrder, newer.chapters[0].levels.at(-1)!.turnOrder);
-    assert.equal(page.contentCatalog.version, newer.version);
-
-    page.chapterId = 'liyue'; // A stale route may not assign a level to another chapter.
-    await page.loadPVEContent(page.session);
-    assert.equal(selections, 1);
-    page.levelId = 9; // The current account does not meet Liyue's unlock conditions.
-    await page.loadPVEContent(page.session);
-    assert.equal(selections, 1);
-
-    page.session.dispose();
-    const reset = installContentCatalog(original);
-    await page.loadPVEContent(page.session);
-    assert.equal(getContentCatalog(), reset, 'responses for an ended match cannot install a new catalog');
-    assert.equal(selections, 1);
-  } finally {
-    page.session.dispose();
-    socketManager.setAccount(account);
-    installContentCatalog(original);
-    if (previousDocument) Object.defineProperty(globalThis, 'document', previousDocument);
-    else Reflect.deleteProperty(globalThis, 'document');
-  }
+    const data = { matchId: 'pve-1', chapterId: 'mondstadt', levelId: 1, picked: ['jean'], pickIndex: 1,
+      candidates: ['diluc', 'kaeya'], contentVersion: published.version, contentCatalog: published };
+    page.handlePVESelection(data);
+    assert.deepEqual(pool, data.candidates);
+    assert.deepEqual(page.pvePickedHeroes, ['jean']);
+    assert.equal(page.pvePickIndex, 1);
+    assert.equal(page.pveLevel.name, 'published level');
+    assert.equal(page.contentCatalog.version, published.version);
+    page.handlePVESelection({ ...data, matchId: 'stale-match', candidates: ['furina'] });
+    assert.deepEqual(pool, data.candidates, 'another match cannot replace the current draft');
+  } finally { page.session.dispose(); installContentCatalog(original); }
 });

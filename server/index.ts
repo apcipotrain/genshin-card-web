@@ -13,6 +13,8 @@ import { Server as SocketIOServer } from 'socket.io';
 import { getLevelAndProgress } from './AccountManager.js';
 import { AccountApiClient } from './AccountApiClient.js';
 import { PvpSettlementQueue, type PendingSettlement } from './PvpSettlementQueue.js';
+import { PveSettlementQueue } from './PveSettlementQueue.js';
+import { PveMatchService } from './PveMatchService.js';
 import { RoomManager } from './RoomManager.js';
 import { GameHost } from './GameHost.js';
 import { ContentCatalogClient } from './ContentCatalogClient.js';
@@ -53,6 +55,12 @@ const accountManager = new AccountApiClient(
   process.env.GAME_SERVICE_KEY || '',
 );
 const contentCatalogClient = new ContentCatalogClient(process.env.ACCOUNT_API_URL || 'http://127.0.0.1:8080');
+const pveSettlementQueue = new PveSettlementQueue(
+  process.env.PVE_SETTLEMENT_JOURNAL || fileURLToPath(new URL('../.runtime/pve-settlements.json', import.meta.url)),
+  entry => accountManager.settlePVE(entry),
+);
+const pveMatches = new PveMatchService(io, () => contentCatalogClient.latest(), pveSettlementQueue);
+setInterval(() => { void pveSettlementQueue.flush(); }, 30000).unref();
 const settlementQueue = new PvpSettlementQueue(
   process.env.SETTLEMENT_JOURNAL || fileURLToPath(new URL('../.runtime/pvp-settlements.json', import.meta.url)),
   entry => accountManager.settlePVP(entry.accountId, entry.amount, entry.role, entry.won, entry.operationId),
@@ -129,6 +137,7 @@ function releaseGamePlayer(roomId: string, socketId: string): void {
 // ==================== Socket.IO 事件处理 ====================
 
 io.on('connection', (socket) => {
+  let pveRequestEpoch = 0;
   const bindSession = (token: string) => {
     const oldId = tokenToSocket.get(token);
     if (oldId && oldId !== socket.id) {
@@ -145,8 +154,14 @@ io.on('connection', (socket) => {
   let accountQueue = Promise.resolve();
   const onAsync = (event: string, handler: (...args: any[]) => Promise<void>, errorEvent = 'error_msg') => {
     socket.on(event, (...args: any[]) => {
+      const pveEpoch = event.startsWith('pve_') ? pveRequestEpoch : undefined;
       accountQueue = accountQueue.then(async () => {
         if (!socket.connected) return;
+        if (pveEpoch !== undefined && pveEpoch !== pveRequestEpoch) {
+          const ack = args[args.length - 1];
+          if (typeof ack === 'function') ack({ success: false, reason: '请求已取消' });
+          return;
+        }
         const token = socketToToken.get(socket.id);
         if (token && tokenToSocket.get(token) !== socket.id) return;
         await handler(...args);
@@ -203,6 +218,9 @@ io.on('connection', (socket) => {
       bindSession(data.token);
       socket.emit('logged_in', { account, token: data.token });
 
+      try { if (pveMatches.reconnect(account.id, data.token, socket)) return; }
+      catch (error) { socket.emit('pve_error', { reason: error instanceof Error ? error.message : 'PVE恢复失败' }); return; }
+
       // 检查是否在原位的房间中（重连）
       const found = roomManager.findPlayer(data.token);
       if (found) {
@@ -245,6 +263,7 @@ io.on('connection', (socket) => {
   socket.on('resume_game_ready', (data: { roomId?: string; resumeId?: string }) => {
     const token = socketToToken.get(socket.id);
     if (!token || tokenToSocket.get(token) !== socket.id) return;
+    if (pveMatches.resumeReady(token, socket, data)) return;
     const found = roomManager.findPlayer(token);
     if (!found || found.roomId !== data?.roomId || typeof data.resumeId !== 'string') return;
     gameHosts.get(found.roomId)?.resumeReady(socket.id, data.resumeId);
@@ -253,6 +272,7 @@ io.on('connection', (socket) => {
   onAsync('logout', async () => {
     const token = socketToToken.get(socket.id);
     if (token) {
+      pveMatches.leaveSession(token, socket.id);
       await accountManager.logout(token);
       const roomId = socketToRoom.get(socket.id) || roomManager.findPlayer(token)?.roomId;
       roomManager.leaveRoom(token);
@@ -314,6 +334,7 @@ io.on('connection', (socket) => {
       socket.emit('error_msg', { reason: 'token无效' });
       return;
     }
+    if (pveMatches.hasAccount(account.id)) { socket.emit('error_msg', { reason: '请先退出PVE选将或对局再进入PVP房间' }); return; }
 
     // 检查是否已在其他房间，若有则完全退出（Socket.IO房间 + GameHost + RoomManager）
     const existing = roomManager.findPlayer(token);
@@ -367,6 +388,7 @@ io.on('connection', (socket) => {
       socket.emit('error_msg', { reason: 'token无效' });
       return;
     }
+    if (pveMatches.hasAccount(account.id)) { socket.emit('error_msg', { reason: '请先退出PVE选将或对局再进入PVP房间' }); return; }
 
     // 检查是否已在其他房间
     const existing = roomManager.findPlayer(token);
@@ -755,32 +777,46 @@ io.on('connection', (socket) => {
     // 这里不需要额外处理
   });
 
-  // ---------- PVE 经验值上报 ----------
-
-  onAsync('add_exp', async (data: { totalExp: number }, ack?: (result: any) => void) => {
+  // ---------- 正式PVE：服务端选将、执行和结算 ----------
+  const withPveAccount = (handler: (account: NonNullable<Awaited<ReturnType<typeof accountManager.validateToken>>>, token: string, data: any) => Promise<void> | void) =>
+    async (data: any, ack?: (result: any) => void) => {
+      try {
+        const epoch = pveRequestEpoch;
+        const token = socketToToken.get(socket.id);
+        const account = token ? await accountManager.validateToken(token) : null;
+        if (epoch !== pveRequestEpoch) {
+          if (typeof ack === 'function') ack({ success: false, reason: '请求已取消' });
+          return;
+        }
+        if (!account || !token || !socket.connected || socketToToken.get(socket.id) !== token || tokenToSocket.get(token) !== socket.id) throw Error('请先登录');
+        await handler(account, token, data);
+        ack?.({ success: true });
+      } catch (error) {
+        const result = { success: false, reason: error instanceof Error ? error.message : 'PVE请求失败' };
+        if (typeof ack === 'function') ack(result); else socket.emit('pve_error', result);
+      }
+    };
+  onAsync('pve_prepare', withPveAccount(async (account, token, data) => {
+    const inPvp = roomManager.getRoomList().some(room => roomManager.getRoom(room.id)?.slots.some(slot => slot.accountId === account.id));
+    if (inPvp) throw Error('请先退出PVP房间再进入PVE');
+    await pveMatches.prepare(account, token, socket, data?.levelId, data?.aiDelayMs);
+  }));
+  onAsync('pve_pick', withPveAccount((account, _token, data) => pveMatches.pick(account.id, socket, data)));
+  // Cancellation must bypass the account I/O queue; otherwise a late preparation
+  // could reopen the page before its queued leave is allowed to run.
+  socket.on('pve_leave', (data?: { matchId?: string }, ack?: (result: any) => void) => {
+    pveRequestEpoch++;
     const token = socketToToken.get(socket.id);
-    if (!token) {
-      ack?.({ success: false, reason: '未登录' });
-      return;
-    }
-    if (!data || !Number.isSafeInteger(data.totalExp) || data.totalExp < 0 || data.totalExp > 100000) {
-      ack?.({ success: false, reason: '经验值无效' });
-      return;
-    }
-    const result = await accountManager.addExp(token, data.totalExp);
-    if (result) {
-      ack?.({ success: true, oldLevel: result.oldLevel, newLevel: result.newLevel, totalExp: result.totalExp, leveledUp: result.leveledUp });
-    } else {
-      ack?.({ success: false, reason: '账号不存在' });
-    }
+    const authorized = !!token && tokenToSocket.get(token) === socket.id;
+    if (authorized) pveMatches.leaveSession(token!, socket.id, data?.matchId);
+    if (typeof ack === 'function') ack({ success: authorized });
   });
+  onAsync('pve_set_ai_delay', withPveAccount((account, _token, data) => pveMatches.setAIDelay(account.id, socket.id, data?.aiDelayMs)));
 
-  // ---------- PVE 星级同步 ----------
-  onAsync('save_pve_stars', async (data: { stars: Record<number, number> }, ack?: (result: any) => void) => {
-    const token = socketToToken.get(socket.id);
-    if (!token) { ack?.({ success: false, reason: '未登录' }); return; }
-    const ok = await accountManager.savePVEStars(token, data?.stars);
-    ack?.({ success: ok });
+  // Retire browser-authored rewards. Only a completed authoritative match can reach Java settlement.
+  for (const event of ['add_exp', 'save_pve_stars']) socket.on(event, (_data: unknown, ack?: (result: any) => void) => {
+    const failure = { success: false, reason: 'PVE奖励由服务端对局结算，客户端不能上报经验或星数' };
+    if (typeof ack === 'function') ack(failure); else socket.emit('error_msg', failure);
   });
 
   // ---------- 设置同步（BGM/语音/AI速度） ----------
@@ -795,6 +831,7 @@ io.on('connection', (socket) => {
 
   socket.on('disconnect', () => {
     console.log(`[Server] 断线: ${socket.id}`);
+    pveMatches.disconnect(socket.id);
 
     const roomId = socketToRoom.get(socket.id);
     if (roomId) {
@@ -1083,9 +1120,10 @@ try {
   process.exit(1);
 }
 void settlementQueue.flush();
+void pveSettlementQueue.flush();
 httpServer.listen(PORT, () => {
   console.log('========================================');
-  console.log(`  原神杀 PVP 服务器已启动`);
+  console.log(`  原神杀 PVE/PVP 服务器已启动`);
   console.log(`  地址: http://localhost:${PORT}`);
   console.log(`  WebSocket: ws://localhost:${PORT}`);
   console.log('========================================');

@@ -6,7 +6,7 @@ import type { Server as SocketIOServer, Socket } from 'socket.io';
 import { randomUUID } from 'node:crypto';
 import {
   PlayerState, RoleType, GameEvent, Card, GenderType, EquipmentType,
-  IPlayerDriver, GameContextSnapshot
+  IPlayerDriver, GameContextSnapshot, Faction
 } from '../src/core/types.js';
 import { EventBus } from '../src/core/EventBus.js';
 import { DeckManager } from '../src/core/DeckManager.js';
@@ -14,7 +14,7 @@ import { CardEffectManager } from '../src/core/CardEffectManager.js';
 import { DamageSystem } from '../src/core/DamageSystem.js';
 import { EquipEffectManager } from '../src/core/EquipEffectManager.js';
 import { GameSession } from '../src/core/GameSession.js';
-import { DEFAULT_AI_DECISION_DELAY_MS } from '../src/core/GameTiming.js';
+import { DEFAULT_AI_DECISION_DELAY_MS, normalizeAIDecisionDelay } from '../src/core/GameTiming.js';
 import { GameFlowController } from '../src/core/GameFlowController.js';
 import { SkillManager } from '../src/core/skills/SkillManager.js';
 import { bindRuleCatalog } from '../src/core/rules/RuleRuntime.js';
@@ -26,6 +26,16 @@ import { CARD_DATA } from '../src/data/CardData.js';
 import { getContentCatalog, type ContentCatalog } from '../src/data/heroes.js';
 import type { Account } from './AccountManager.js';
 import type { RoomSlot } from './RoomManager.js';
+import type { PVELevel } from '../src/data/ContentTypes.js';
+
+export interface PveBattle {
+  matchId: string;
+  chapterId: string;
+  levelId: number;
+  level: PVELevel;
+  turnOrder: number[];
+  aiDelayMs?: number;
+}
 
 /** 每个槽位对应的玩家信息 */
 interface PlayerSlotInfo {
@@ -39,6 +49,8 @@ interface PlayerSlotInfo {
 export class GameHost {
   static readonly RECONNECT_GRACE_MS = 60_000;
   readonly contentCatalog: ContentCatalog;
+  readonly mode: 'pve' | 'pvp';
+  private pveAIDelayMs = DEFAULT_AI_DECISION_DELAY_MS;
   private roomId: string;
   private io: SocketIOServer;
   private eventBus!: EventBus;
@@ -81,10 +93,13 @@ export class GameHost {
     tokenToSocket: Map<string, string>, // token → socketId
     monarchSlotIndex?: number,
     contentCatalog: ContentCatalog = getContentCatalog(),
+    readonly pve?: PveBattle,
   ) {
     this.roomId = roomId;
     this.io = io;
     this.contentCatalog = contentCatalog;
+    this.mode = pve ? 'pve' : 'pvp';
+    this.pveAIDelayMs = normalizeAIDecisionDelay(pve?.aiDelayMs ?? DEFAULT_AI_DECISION_DELAY_MS);
 
     // 对局座位独立于房间槽位：先排主公与随机座次，再生成连续的 playerId。
     // 保留原 slot.index，供选将、账号与连接映射使用；不改动房间数组。
@@ -136,6 +151,10 @@ export class GameHost {
         nextSlashDamageBonus: 0,
         wineUsedThisTurn: false,
       };
+      if (pve) {
+        player.faction = playerId < pve.level.allyCount ? Faction.Ally : Faction.Enemy;
+        if (!isReal) player.playerName = playerId < pve.level.allyCount ? `副将${playerId}` : player.name;
+      }
 
       this.players.push(player);
       this.playerSlotMap.set(playerId, {
@@ -192,11 +211,11 @@ export class GameHost {
     this.drivers = new Map();
     for (const [pid, slotInfo] of this.playerSlotMap) {
       if (slotInfo.isAI) {
-        this.drivers.set(pid, new DelayedAIDriver(pid, () => DEFAULT_AI_DECISION_DELAY_MS, this.session, this.contentCatalog));
+        this.drivers.set(pid, new DelayedAIDriver(pid, () => this.mode === 'pve' ? this.pveAIDelayMs : DEFAULT_AI_DECISION_DELAY_MS, this.session, this.contentCatalog));
       } else if (slotInfo.socketId) {
         const socket = this.io.sockets.sockets.get(slotInfo.socketId);
         if (socket) {
-          this.drivers.set(pid, new RemotePlayerDriver(pid, socket, this.session, () => this.getAuthorizedHandPlayerIds(pid)));
+          this.drivers.set(pid, new RemotePlayerDriver(pid, socket, this.session, () => this.getAuthorizedHandPlayerIds(pid), this.contentCatalog));
         } else {
           // 断线了，用AI暂代
           this.drivers.set(pid, new DelayedAIDriver(pid, () => DEFAULT_AI_DECISION_DELAY_MS, this.session, this.contentCatalog));
@@ -215,6 +234,7 @@ export class GameHost {
 
     // SkillManager
     this.skillManager = new SkillManager(this.deck, this.eventBus, this.damageSystem, this.drivers, this.players, this.contentCatalog);
+    this.skillManager.cardEffectManager = this.cardEffectManager as any;
     (this.cardEffectManager.skillManager as any) = this.skillManager as any;
     (this.damageSystem.skillManager as any) = this.skillManager as any;
 
@@ -231,7 +251,7 @@ export class GameHost {
 
     // PVP 模式延迟：DelayedAIDriver 已为每次 AI 决策提供统一的 1600ms 延迟，
     // 此处仅保留回合间延迟，aiActionDelayMs 归零避免双重叠加
-    this.flowController.turnDelayMs = 2500;       // 回合间 2.5 秒
+    this.flowController.turnDelayMs = this.mode === 'pve' ? 500 : 2500;
     this.flowController.aiActionDelayMs = 0;      // DelayedAIDriver 已覆盖每次决策延迟
 
     // ==================== 转发事件到各客户端 ====================
@@ -404,8 +424,8 @@ export class GameHost {
   }
 
   /** Bind only an authenticated session token, never a client-supplied player ID. */
-  handleReconnect(token: string, socket: Socket): any | null {
-    if (!this.session.active || this.winner) return null;
+  handleReconnect(token: string, socket: Socket, allowPveSettlement = false): any | null {
+    if (!this.session.active || (this.winner && !(allowPveSettlement && this.mode === 'pve'))) return null;
     const entry = [...this.playerSlotMap].find(([, info]) => !info.isAI && info.token === token);
     if (!entry) return null;
     const [playerId, info] = entry;
@@ -428,7 +448,7 @@ export class GameHost {
   }
 
   private getResumeState(playerId: number, resumeId: string): any {
-    return { roomId: this.roomId, resumeId, contentVersion: this.contentCatalog.version, contentCatalog: this.contentCatalog,
+    return { roomId: this.roomId, resumeId, mode: this.mode, ...(this.pve ? { pve: this.pve } : {}), contentVersion: this.contentCatalog.version, contentCatalog: this.contentCatalog,
       players: this.getSanitizedPlayers(playerId), yourPlayerId: playerId, monarchRegion: this.getMonarchRegion(),
       drawPileCount: this.deckPileCount, phase: this.resumePhase, currentPlayerId: this.resumeCurrentPlayerId,
       round: this.flowController?.roundCount ?? 0, turn: this.flowController?.currentTurnInRound ?? 0,
@@ -477,6 +497,7 @@ export class GameHost {
 
   /** PVP 客户端只依赖服务端确认的主公地区选择 BGM，避免从本地座位或隐藏身份推断。 */
   getMonarchRegion(): string {
+    if (this.pve) return this.contentCatalog.chapters.find(chapter => chapter.id === this.pve!.chapterId)?.region ?? '';
     if (this.monarchPlayerId < 0) return '';
     return this.players.find(player => player.id === this.monarchPlayerId)?.region || '';
   }
@@ -491,7 +512,12 @@ export class GameHost {
     const monarchHumanId = this.monarchPlayerId >= 0 && !this.playerSlotMap.get(this.monarchPlayerId)?.isAI
       ? this.monarchPlayerId : undefined;
 
-    await this.flowController.startGame(monarchHumanId);
+    await this.flowController.startGame(this.pve ? 0 : monarchHumanId, this.pve?.turnOrder);
+  }
+
+  /** PVE personal pacing is server-owned; PVP keeps the common room interval. */
+  setPveAIDelay(value: unknown): void {
+    if (this.pve) this.pveAIDelayMs = normalizeAIDecisionDelay(value);
   }
 
   /** 终止游戏（所有玩家离开时调用） */

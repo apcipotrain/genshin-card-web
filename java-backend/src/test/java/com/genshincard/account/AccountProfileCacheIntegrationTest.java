@@ -58,6 +58,7 @@ class AccountProfileCacheIntegrationTest {
     @Autowired AccountProfileCache cache;
     @Autowired AccountService service;
     @Autowired TransactionTemplate transactions;
+    @Autowired ContentCatalogService contentCatalog;
     @MockitoSpyBean AccountRepository repository;
     private final HttpClient client = HttpClient.newHttpClient();
     private final Set<String> ownedAccountIds = new LinkedHashSet<>();
@@ -112,8 +113,12 @@ class AccountProfileCacheIntegrationTest {
         assertThat(call("PUT", "/api/account/settings", Map.of("bgmEnabled", false, "bgmVolume", 25), session.token(), null).status()).isEqualTo(200);
         assertThat(nested(readAfterInvalidation(session), "settings")).containsEntry("bgmEnabled", false).containsEntry("bgmVolume", 25);
 
-        assertThat(call("PUT", "/api/account/pve-stars", Map.of("stars", Map.of("1", 3, "2", 1)), session.token(), null).status()).isEqualTo(200);
-        assertThat(nested(readAfterInvalidation(session), "pveStars")).containsEntry("1", 3).containsEntry("2", 1);
+        assertThat(call("POST", "/internal/accounts/" + session.id() + "/pve-result",
+                Map.of("amount", 20, "operationId", "cache:pve", "levelId", 1,
+                        "contentVersion", contentCatalog.latest().version(), "stars", 3), null, INTERNAL_KEY).status()).isEqualTo(200);
+        Map<String, Object> changed = readAfterInvalidation(session);
+        assertThat(changed).containsEntry("exp", 20);
+        assertThat(nested(changed, "pveStars")).containsEntry("1", 3);
     }
 
     @Test
@@ -160,7 +165,7 @@ class AccountProfileCacheIntegrationTest {
         transactions.executeWithoutResult(status -> {
             service.updateProfile(session.authorization(), "应当回滚", null);
             service.saveSettings(session.authorization(), Map.of("bgmEnabled", false));
-            service.saveStars(session.authorization(), Map.of("1", 3));
+            service.settlePve(session.id(), 20, "rollback:pve", 1, contentCatalog.latest().version(), 3);
             service.settle(session.id(), 25, "rollback:exp", null, null);
             service.settle(session.id(), 100, "rollback:pvp", "Minister", true);
             assertThat(redis.opsForValue().get(dataKey(session.id()))).isEqualTo(originalCache);

@@ -26,6 +26,7 @@ import static org.assertj.core.api.Assertions.assertThat;
         "spring.datasource.url=jdbc:h2:mem:account-tests;DB_CLOSE_DELAY=-1;LOCK_TIMEOUT=10000",
         "app.game-service-key=test-game-service-secret",
         "app.profile-cache.enabled=false",
+        "app.content-cache.enabled=false",
         "app.legacy-accounts="
 })
 class AccountApiTest {
@@ -34,6 +35,7 @@ class AccountApiTest {
     @Autowired JsonMapper json;
     @Autowired LegacyAccountImporter importer;
     @Autowired TransactionTemplate transactions;
+    @Autowired ContentCatalogService contentCatalog;
     private final HttpClient client = HttpClient.newHttpClient();
     private static final String INTERNAL_KEY = "test-game-service-secret";
 
@@ -94,12 +96,18 @@ class AccountApiTest {
     @Test
     @SuppressWarnings("unchecked")
     void profileSettingsAndStarsPersistAndStarsCannotRegress() throws Exception {
-        String token = token(signup("profile"));
+        Response registration = signup("profile");
+        String token = token(registration);
+        String id = (String) account(registration).get("id");
         assertThat(call("PATCH", "/api/account/profile", Map.of("nickname", "雷电", "avatar", "hero:raiden"), token, null).status()).isEqualTo(200);
         call("PUT", "/api/account/settings", Map.of("bgmEnabled", false), token, null);
         call("PUT", "/api/account/settings", Map.of("bgmVolume", 30), token, null);
-        call("PUT", "/api/account/pve-stars", Map.of("stars", Map.of("1", 3, "2", 1)), token, null);
-        call("PUT", "/api/account/pve-stars", Map.of("stars", Map.of("1", 1, "3", 2)), token, null);
+        String version = contentCatalog.latest().version();
+        for (int[] result : new int[][] {{1, 3}, {2, 1}, {1, 1}, {3, 2}}) {
+            assertThat(call("POST", "/internal/accounts/" + id + "/pve-result",
+                    Map.of("amount", 0, "operationId", "profile:" + result[0] + ":" + result[1],
+                            "levelId", result[0], "contentVersion", version, "stars", result[1]), null, INTERNAL_KEY).status()).isEqualTo(200);
+        }
         Map<String, Object> profile = account(call("GET", "/api/account", null, token, null));
         assertThat(profile).containsEntry("nickname", "雷电").containsEntry("avatar", "hero:raiden");
         assertThat((Map<String, Object>) profile.get("settings")).containsEntry("bgmEnabled", false).containsEntry("bgmVolume", 30);
@@ -111,8 +119,8 @@ class AccountApiTest {
     void invalidRequestsCannotMutateState() throws Exception {
         String token = token(signup("validate"));
         assertThat(call("PATCH", "/api/account/profile", Map.of("nickname", "   "), token, null).status()).isEqualTo(400);
-        assertThat(call("PUT", "/api/account/pve-stars", Map.of("stars", Map.of("1", 4)), token, null).status()).isEqualTo(400);
-        assertThat(call("PUT", "/api/account/pve-stars", Map.of("stars", Map.of("1", 1.5)), token, null).status()).isEqualTo(400);
+        assertThat(call("PUT", "/api/account/pve-stars", Map.of("stars", Map.of("1", 4)), token, null).status()).isEqualTo(403);
+        assertThat(call("PUT", "/api/account/pve-stars", Map.of("stars", Map.of("1", 1.5)), token, null).status()).isEqualTo(403);
         assertThat(call("PUT", "/api/account/settings", Map.of("__proto__", "invalid"), token, null).status()).isEqualTo(400);
         assertThat(call("POST", "/api/auth/signup", Map.of("name", "incomplete"), null, null).status()).isEqualTo(400);
         assertThat(call("POST", "/api/auth/login", Map.of("name", "validate", "password", "密".repeat(25)), null, null).status()).isEqualTo(400);

@@ -1,6 +1,6 @@
 # Java 后端使用指南
 
-> 按当前源码核对：2026-11-30。本文解释账号、角色技能和关卡内容服务的代码和配置；安装步骤见[使用文档](使用文档.md)，请求字段见[接口文档](接口文档.md)。
+> 按当前源码核对：2026-12-07。本文解释账号、角色技能和关卡内容服务的代码和配置；安装步骤见[使用文档](使用文档.md)，请求字段见[接口文档](接口文档.md)。
 
 ## Java 在本项目中负责什么
 
@@ -16,7 +16,7 @@ AccountController → AccountService → AccountRepository → H2
                          └─ AccountProfileCache → Redis
 ```
 
-网页的账号操作当前主要沿 Socket.IO 转到 Java；Vite 同时将 `/api` 代理到 Java，便于同源访问。PVE 在浏览器运行共享的 TypeScript 核心，PVP 在 Node.js 服务端运行同一套核心。回合循环、出牌响应、技能和伤害结算都不在 Java 服务里。
+网页的账号操作当前主要沿 Socket.IO 转到 Java；Vite 同时将 `/api` 代理到 Java，便于同源访问。正式 PVE 与 PVP 都由 Node.js 的 `GameHost` 执行共享核心，浏览器提交选择并显示状态。回合循环、出牌响应、技能和伤害结算都不在 Java 服务里；Java 接收可信游戏服务的完成命令，并负责原子持久化。
 
 ## 启动与检查
 
@@ -54,7 +54,7 @@ Java 包目录是 `java-backend/src/main/java/com/genshincard/account/`。
 |---|---|---|
 | `AccountApplication.java` | Spring Boot 启动入口 | `main` 与应用注解 |
 | `AccountController.java` | 定义 HTTP 路径、输入结构和请求参数 | `Credentials`、`login`、`account` |
-| `AccountService.java` | 密码验证、会话、资料更新、星级与事务结算 | `login`、`profile`、`evictProfileAfterCommit`、`settle` |
+| `AccountService.java` | 密码验证、会话、资料更新、星级与事务结算 | `login`、`profile`、`evictProfileAfterCommit`、`settle`、`settlePve` |
 | `AccountRepository.java` | 使用 `JdbcTemplate` 执行参数化 SQL | `findByName`、`createSession`、`findById` |
 | `AccountProfileCache.java` | Redis 公开资料缓存、TTL、失效与故障回源 | `get`、`evict`、三个 Lua 脚本 |
 | `ContentCatalog.java` | 角色、技能、种子与已发布目录的数据结构 | 稳定 ID、`handlerKey`、参数 |
@@ -103,7 +103,25 @@ Java 包目录是 `java-backend/src/main/java/com/genshincard/account/`。
 
 Node.js 的 `PvpSettlementQueue` 将未确认命令保存在 `.runtime/pvp-settlements.json`，启动和后台重试会继续提交。每条命令包含账号 ID、经验、身份、胜负和操作编号，不包含玩家 Token。内部接口使用单独的 `X-Game-Service-Key`，网页不需要这个密钥。
 
-PVE 仍由浏览器模拟后上报星级和奖励，服务器目前验证数据格式与取值范围，尚未独立重放或验证 PVE 胜负。讲解项目时应区分这条链路和服务端运行的 PVP 对局。
+## PVE 如何可信结算
+
+正式 PVE 的状态保存在 Node.js，不由浏览器上传胜负或奖励。`PveMatchService` 先读取 Java 账号进度与已发布目录，检查解锁条件，在服务器生成候选并保存选将步骤；完成选将后使用 `GameHost` 执行本局数据库规则。终局按友方阵亡人数评为 3／2／1 星，失败为 0 星；正常完成沿用 20 点基础经验，提前退出或异常中止不发奖。
+
+```text
+PveMatchService.finish（可信终局）
+  → PveSettlementQueue（先持久化命令）
+  → AccountApiClient.settlePVE
+  → POST /internal/accounts/{id}/pve-result
+  → AccountService.settlePve（事务、账号行锁）
+  → 经验 + 最高星级 + account_operations
+  → 提交后失效资料缓存，返回确认结果
+```
+
+内部请求携带 `X-Game-Service-Key` 和 `{ amount, operationId, levelId, contentVersion, stars }`。`contentVersion` 使用本局固定版本，Java 验证这个历史快照中存在该正式关卡，因此发布新内容不会阻止旧局结算。账号行锁串行化同一账号的并发更新；事务保证经验、星级和账本同时提交或回滚；操作编号和请求摘要保证重试不重复发奖，同编号改参数返回 409。这三者分别处理并发、部分成功与重复请求。
+
+`PveSettlementQueue` 将已完成但未确认的命令保存在 `.runtime/pve-settlements.json`，启动和后台重试继续提交。Java 暂不可用时网页显示待结算；确认后读取账号进度。公开 `PUT /api/account/pve-stars` 返回 403，Socket `save_pve_stars`／`add_exp` 返回失败，浏览器不能直接提高星级或经验。星级展示只取当前账号的服务端确认记录，不再与旧全局 `localStorage` 星级合并。
+
+结算队列可以恢复未确认命令，PVE/PVP 活动对局仍是进程内状态；已有 60 秒断线恢复和原 15 秒操作时限，尚不能在游戏服务重启后恢复牌局。Java 不重放每张牌，而是信任经过服务密钥认证的游戏服务，不能把内部密钥提供给客户端。
 
 ## Redis 资料缓存
 
@@ -206,12 +224,12 @@ docker compose exec redis redis-cli TTL 'gc:account-profile:v1:{abc}:data'
 ### 游戏怎样读取数据库配置
 
 1. 网页启动先请求 `GET /api/content/catalog`，验证后安装目录，再创建图鉴、章节和登录页面。失败时提供重新加载入口，不使用隐藏的静态降级。
-2. 章节页打开时读取当前目录；PVE 每局进入选将前再次读取，检查关卡所属章节和解锁条件。阵容、禁选、座次、背景与该局 `SkillManager` 使用同一份快照。
+2. 章节页打开时读取当前目录；PVE 每次准备由 Node.js 读取并固定目录，检查账号等级、数据库星级、关卡所属章节和解锁条件。阵容、禁选、座次、背景与该局 `SkillManager` 使用同一份快照。
 3. PVP 每次开始选将由 Node.js 请求当前目录，选将期间固定该版本；异步请求返回后再次验证成员、准备状态和 AI 数量。
 4. 选将消息及 `game_start` 携带 `contentVersion` 与 `contentCatalog`。浏览器先同步验证安装，再向页面分发，后续 prompt 不会因额外异步拉取而漏接。
 5. `GameHost` 和 `SkillManager` 捕获不可变快照，其他房间读取或发布新版本不会改变正在进行的规则。新发布的内容在后续新局生效。
 
-若浏览器收到与当前规则处理器不兼容的目录，会结束本地交互并阻断后续对局事件，直到收到可验证的新 `game_start`。房间重连通知在选将或对局期间也携带原目录；这只恢复资料版本信息，完整对局控制恢复仍属于待办。
+若浏览器收到与当前规则处理器不兼容的目录，会结束本地交互并阻断后续对局事件，直到收到可验证的新 `game_start`。选将与活动对局恢复携带原目录，网页通过 `game_resume → resume_game_ready` 握手恢复牌桌，再接收状态和未过期询问；恢复原 15 秒截止时间，不重新计时。该恢复只在同一 Node.js 进程、原登录会话与 60 秒窗口内有效。
 
 旧版本仍可通过 `GET /api/content/catalog/{version}` 读取。版本是种子结构序列化后的 SHA-256，与 npm 包版本、账号经验等级无关。
 
@@ -273,7 +291,8 @@ Invoke-RestMethod 'http://127.0.0.1:8080/internal/content/catalog' -Method Post 
 | `LEGACY_ACCOUNTS_FILE` | 启动脚本默认设置为本项目 `server/accounts.json` 的绝对路径 |
 | `GAME_SERVICE_KEY` | 两个后端共用；未设置时启动脚本生成并读取 `.cache/game-service-key` |
 | `PORT` | Node.js 默认 `3457`；更改后还需同步 Vite 的 `/socket.io` 代理目标 |
-| `SETTLEMENT_JOURNAL` | 覆盖 Node.js 待结算文件路径 |
+| `SETTLEMENT_JOURNAL` | 覆盖 Node.js PVP 待结算文件路径 |
+| `PVE_SETTLEMENT_JOURNAL` | 覆盖 Node.js PVE 待结算文件路径 |
 
 修改 Java 端口时同时更新 `ACCOUNT_API_URL`，仅改监听端口不会自动更新调用地址。
 
@@ -285,22 +304,23 @@ Invoke-RestMethod 'http://127.0.0.1:8080/internal/content/catalog' -Method Post 
 | `.cache/backend-runtime/*.jar` | 启动器复制出的运行副本，退出时清理 |
 | `.cache/game-service-key` | 本地内部服务密钥 |
 | `.runtime/pvp-settlements.json` | 未确认的 PVP 结算命令 |
+| `.runtime/pve-settlements.json` | 已完成对局、未确认的 PVE 结算命令 |
 
 Windows 会锁定正在运行的 jar。当前启动器运行独立副本，使 Maven 可以重新打包 `target` 中的构建产物；如果手动运行旧的 `target` jar 后遇到 `Unable to rename ...jar.original`，先停止那个 Java 进程，再使用项目启动脚本。端口占用时也应先确认是否已有服务在运行，避免混用不同启动批次。
 
 ## 如何验证与继续学习
 
-`npm run backend:test` 的接口测试使用独立的 H2 内存数据库，文件持久化测试使用临时目录。`npm run test:backend:smoke` 则连接已运行的 Java 和游戏服务并创建测试账号，应配合独立测试数据库使用；它不会自动为现有服务切换数据库。
+`npm run backend:test` 的接口测试使用独立的 H2 内存数据库，文件持久化测试使用临时目录。`PveSettlementApiTest` 覆盖内部认证、XP／星级原子提交、并发去重、最高星级、历史版本、账本失败回滚和提交后缓存失效。`npm run test:backend:smoke` 连接已运行的 Java 和游戏服务并创建测试账号，应配合独立测试数据库和 `GAME_SERVICE_KEY` 使用；它不会自动为现有服务切换数据库。
 
-内容目录跨服务验收先运行 `npm run backend:package`，再运行 `npm run test:content:smoke`。后者自动创建隔离 H2 文件和临时服务，验证内容发布、关卡新增、历史快照、选将固定版本、星级保留和重启持久化，无需 Redis，也不会连接正常账号库。
+内容目录跨服务验收先运行 `npm run backend:package`，再分别运行 `npm run test:content:smoke` 和 `npm run test:pve:smoke`。两者自动创建隔离 H2 文件和临时服务，验证内容发布、关卡新增、历史快照、选将固定版本、星级保留和重启持久化，无需 Redis，也不会连接正常账号库。
 
 推荐依次阅读并验证：
 
 1. 注册、登录、读取资料、退出后 Token 失效。
 2. 修改资料与设置，观察 Controller、Service、Repository 各改什么。
-3. PVE 星级只保留每关较高值的合并规则。
+3. 服务端 PVE 终局如何生成可信命令，Java 如何在同一事务保存经验和最高星级。
 4. 同编号结算重试、不同编号并发结算，理解事务、行锁与幂等的分工。
-5. `AccountApiClient` 的 5 秒请求超时和 `PvpSettlementQueue` 的持久化重试。
+5. `AccountApiClient` 的 5 秒请求超时，以及 `PvpSettlementQueue`／`PveSettlementQueue` 的持久化重试。
 6. 资料缓存的命中、TTL、事务提交后失效与 generation 校验，区分数据库事务和缓存最终一致性。
 
 接口调用示例、Socket.IO 事件和对局交互格式统一维护在[接口文档](接口文档.md)。

@@ -4,10 +4,11 @@
 
 import { io, Socket } from 'socket.io-client';
 import { installContentCatalog } from '../data/heroes';
+import { syncPVEStarsFromServer } from '../data/PVELevels';
 
 const CATALOG_EVENTS = new Set([
   'hero_select_start', 'hero_select_waiting', 'hero_select_monarch_picked',
-  'hero_select_result', 'game_start', 'game_resume',
+  'hero_select_result', 'pve_hero_select', 'game_start', 'game_resume',
 ]);
 const MATCH_DATA_EVENTS = new Set(['game_event', 'prompt', 'prompt_closed', 'game_over', 'game_resume_state']);
 
@@ -51,7 +52,7 @@ class SocketManager {
   private eventHandlers: Map<string, Set<EventHandler>> = new Map();
   private reconnectCallbacks: Array<() => void> = [];
   private _isConnected = false;
-  private _account: { id: string; name: string; nickname?: string; avatar?: string; level?: number; exp?: number; currentLevelExp?: number; nextLevelExp?: number } | null = null;
+  private _account: { id: string; name: string; nickname?: string; avatar?: string; level?: number; exp?: number; currentLevelExp?: number; nextLevelExp?: number; pveStars?: Record<number, number> } | null = null;
   private _token: string | null = null;
   private contentBlocked = false;
 
@@ -111,7 +112,7 @@ class SocketManager {
       'room_list', 'room_created', 'room_joined', 'room_left',
       'room_update', 'error_msg', 'reconnected',
       'hero_select_start', 'hero_select_result',
-      'hero_select_waiting', 'hero_select_monarch_picked',
+      'hero_select_waiting', 'hero_select_monarch_picked', 'pve_hero_select', 'pve_error',
       'game_start', 'game_resume', 'game_resume_state', 'game_event', 'game_over', 'session_replaced',
       'chat_message',
       'prompt', 'prompt_closed',  // RemotePlayerDriver请求与结束通知
@@ -236,7 +237,7 @@ class SocketManager {
   /** 清除本局游戏相关的所有本地监听器（game_event, prompt, game_start, game_over等），防止下局数据残留 */
   removeGameListeners(): void {
     const gameEvents = ['game_event', 'prompt', 'game_start', 'game_over', '__content_error',
-      'hero_select_start', 'hero_select_result', 'hero_select_waiting', 'hero_select_monarch_picked'];
+      'hero_select_start', 'hero_select_result', 'hero_select_waiting', 'hero_select_monarch_picked', 'pve_hero_select', 'pve_error'];
     for (const event of gameEvents) {
       const handlers = this.eventHandlers.get(event);
       if (handlers) {
@@ -262,7 +263,7 @@ class SocketManager {
   /** Another tab owns this saved session; stop this connection without deleting its shared token. */
   releaseReplacedSession(): void {
     this._token = null;
-    this._account = null;
+    this.setAccount(null);
     this._isConnected = false;
     this.socket?.disconnect();
     this.contentBlocked = true;
@@ -296,7 +297,7 @@ class SocketManager {
   get isConnected() { return this._isConnected; }
   get socketId() { return this.socket?.id || null; }
 
-  setAccount(account: { id: string; name: string; nickname?: string; avatar?: string; level?: number; exp?: number; currentLevelExp?: number; nextLevelExp?: number } | null) {
+  setAccount(account: { id: string; name: string; nickname?: string; avatar?: string; level?: number; exp?: number; currentLevelExp?: number; nextLevelExp?: number; pveStars?: Record<number, number> } | null) {
     if (account && typeof account.exp === 'number' && (account.currentLevelExp === undefined || account.nextLevelExp === undefined)) {
       // 自动从累计经验计算当前等级进度
       const progress = getLevelAndProgress(account.exp);
@@ -304,6 +305,7 @@ class SocketManager {
       account.nextLevelExp = progress.nextExp;
       if (account.level === undefined) account.level = progress.level;
     }
+    if (!account || this._account?.id !== account.id || account.pveStars !== undefined) syncPVEStarsFromServer(account?.pveStars ?? {});
     this._account = account;
   }
 

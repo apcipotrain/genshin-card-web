@@ -35,7 +35,7 @@ const env = { ...process.env, JAVA_BACKEND_PORT: String(apiPort), JAVA_BACKEND_H
   ACCOUNT_API_URL: api, GAME_SERVER_URL: game, GAME_SERVICE_KEY: serviceKey, LEGACY_ACCOUNTS_FILE: '',
   ACCOUNT_DB_URL: `jdbc:h2:file:${resolve(directory, 'accounts').replaceAll('\\', '/')};DB_CLOSE_ON_EXIT=FALSE`,
   ACCOUNT_DB_USER: 'sa', ACCOUNT_DB_PASSWORD: '', ACCOUNT_CACHE_ENABLED: 'false', CONTENT_CACHE_ENABLED: 'false',
-  SETTLEMENT_JOURNAL: resolve(directory, 'settlements.json') };
+  SETTLEMENT_JOURNAL: resolve(directory, 'settlements.json'), PVE_SETTLEMENT_JOURNAL: resolve(directory, 'pve-settlements.json') };
 const children = [];
 const sockets = [];
 function start(name, command, args, cwd = root) {
@@ -91,7 +91,7 @@ async function prepareRoom() {
   const filled = wait(socket, 'room_update', data => data.room.aiFill === 7); socket.emit('set_ai_fill', { count: 7 }); await filled;
   const prepared = wait(socket, 'room_update', data => data.room.slots.some(slot => slot.ready)); socket.emit('toggle_ready', { ready: true }); await prepared;
   const selection = wait(socket, 'hero_select_start'); socket.emit('start_hero_select');
-  return { socket, selection: await selection, token: registration.data.token };
+  return { socket, selection: await selection, token: registration.data.token, accountId: registration.data.account.id };
 }
 async function startMatch(room, expected) {
   assert.equal(room.selection.contentVersion, expected.version);
@@ -128,7 +128,19 @@ try {
   const node = start('game', process.execPath, ['--import', 'tsx', 'server/index.ts']);
   await ready(game + '/api/health', node);
   const firstRoom = await prepareRoom(); // Pin the original version before publishing.
-  assert.equal((await request('/api/account/pve-stars', 'PUT', { stars: { 1: 3 } }, undefined, firstRoom.token)).status, 200);
+  assert.equal((await request('/api/account/pve-stars', 'PUT', { stars: { 1: 3 } }, undefined, firstRoom.token)).status, 403);
+  assert.equal((await firstRoom.socket.timeout(8000).emitWithAck('save_pve_stars', { stars: { 1: 3 } })).success, false);
+  assert.equal((await firstRoom.socket.timeout(8000).emitWithAck('add_exp', { totalExp: 20 })).success, false);
+  const unchanged = (await request('/api/account', 'GET', undefined, undefined, firstRoom.token)).data.account;
+  assert.equal(unchanged.exp, 0); assert.deepEqual(unchanged.pveStars, {});
+  const initialLevel = initial.chapters.flatMap(chapter => chapter.levels).find(level => level.id === 1);
+  assert.ok(initialLevel, 'The fixture catalog must contain official level 1');
+  const pvePath = `/internal/accounts/${encodeURIComponent(firstRoom.accountId)}/pve-result`;
+  const pveReward = { amount: 0, operationId: `content-pve-${randomUUID()}`, levelId: initialLevel.id, contentVersion: initial.version, stars: 3 };
+  assert.equal((await request(pvePath, 'POST', pveReward, undefined, firstRoom.token)).status, 403);
+  const settled = await request(pvePath, 'POST', pveReward, serviceKey);
+  assert.equal(settled.status, 200); assert.equal(settled.data.pveStars['1'], 3);
+  assert.deepEqual((await request(pvePath, 'POST', pveReward, serviceKey)).data, settled.data);
   const draft = { schemaVersion: 3, heroes: structuredClone(initial.heroes), chapters: structuredClone(initial.chapters), rules: structuredClone(initial.rules) };
   draft.heroes[0].title = '数据库发布验收';
   draft.heroes[0].skills[0].desc += '（数据库发布验收）';
@@ -152,6 +164,8 @@ try {
   const published = await request('/internal/content/catalog', 'POST', draft, serviceKey);
   assert.equal(published.status, 200);
   assert.notEqual(published.data.version, initial.version);
+  assert.equal((await request(pvePath, 'POST', { ...pveReward, operationId: `content-pve-${randomUUID()}`, stars: 1 }, serviceKey)).status, 200,
+    'A completed PVE match must settle against its pinned historical catalog after a new publication');
   const rulePlayer = { heroId: 'venti', hp: 5, maxHp: 5 };
   assert.equal(getRuleVM(initial).get('getHandLimit')(rulePlayer), 3);
   assert.equal(getRuleVM(published.data).get('getHandLimit')(rulePlayer), 5);
@@ -175,6 +189,7 @@ try {
     checks: ['published SQL catalog', 'publish authentication', 'immutable old version', 'selection pins old version',
       'new room uses new version', 'real eight-seat Socket.IO starts', 'level configuration and new level published',
       'database executable IR changes real hand limit', 'normal startup uses SQL after explicit import',
+      'public and Socket reward writes rejected', 'trusted PVE settlement is idempotent and accepts pinned historical version',
       'restart preserves published data', 'existing account stars preserved after publish and restart'], api, game, directory };
   await writeFile(resolve(directory, 'report.json'), JSON.stringify(report, null, 2));
   console.log(JSON.stringify(report, null, 2));

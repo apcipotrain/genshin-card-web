@@ -111,3 +111,17 @@ test('service outages, deadlines and rejected settlements are visible to the cal
   const offline = new AccountApiClient('http://unused.test', 'key', async () => { throw new Error('offline'); });
   await assert.rejects(offline.login('alice', 'password'), /offline/);
 });
+
+test('PVE settlement forwards only trusted server metadata and uses the internal service credential', async () => {
+  const entry = { accountId: 'account/encoded', operationId: 'match-id', levelId: 1, contentVersion: 'pinned-version', stars: 3, amount: 20 };
+  const expected = { success: true, oldLevel: 1, newLevel: 1, totalExp: 20, leveledUp: false, pveStars: { 1: 3 } };
+  const server = await fixture((request, response, body) => {
+    assert.equal(request.url, '/internal/accounts/account%2Fencoded/pve-result');
+    assert.equal(request.headers.authorization, undefined);
+    assert.equal(request.headers['x-game-service-key'], 'test-service-key');
+    const { accountId: _id, ...data } = entry;
+    assert.deepEqual(body, data); response.end(JSON.stringify(expected));
+  });
+  try { assert.deepEqual(await server.client.settlePVE(entry), expected); }
+  finally { await server.close(); }
+});

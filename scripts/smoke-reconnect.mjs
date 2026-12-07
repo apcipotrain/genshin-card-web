@@ -30,7 +30,7 @@ const env = { ...process.env, JAVA_BACKEND_PORT: String(apiPort), JAVA_BACKEND_H
   ACCOUNT_API_URL: api, GAME_SERVICE_KEY: randomUUID() + randomUUID(), LEGACY_ACCOUNTS_FILE: '',
   ACCOUNT_DB_URL: `jdbc:h2:file:${resolve(directory, 'accounts').replaceAll('\\', '/')};DB_CLOSE_ON_EXIT=FALSE`,
   ACCOUNT_DB_USER: 'sa', ACCOUNT_DB_PASSWORD: '', ACCOUNT_CACHE_ENABLED: 'false', CONTENT_CACHE_ENABLED: 'false',
-  SETTLEMENT_JOURNAL: resolve(directory, 'settlements.json') };
+  SETTLEMENT_JOURNAL: resolve(directory, 'settlements.json'), PVE_SETTLEMENT_JOURNAL: resolve(directory, 'pve-settlements.json') };
 const children = [], sockets = [];
 function start(name, command, args, cwd = root) {
   const output = createWriteStream(resolve(directory, name + '.log'));

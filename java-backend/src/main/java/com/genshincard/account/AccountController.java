@@ -5,6 +5,7 @@ import jakarta.validation.constraints.Max;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
+import jakarta.validation.constraints.Pattern;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.context.event.EventListener;
 import org.springframework.http.ResponseEntity;
@@ -16,10 +17,12 @@ import java.util.Map;
 class AccountController {
     record Credentials(@NotBlank String name, @NotNull String password) {}
     record ProfileUpdate(String nickname, String avatar) {}
-    record StarUpdate(@NotNull Map<String, Integer> stars) {}
     record ExpUpdate(@NotNull @Min(0) @Max(100000) Integer amount, @NotBlank String operationId) {}
     record PvpResult(@NotNull @Min(0) @Max(100000) Integer amount, @NotBlank String operationId,
                      @NotBlank String role, @NotNull Boolean won) {}
+    record PveResult(@NotNull @Min(0) @Max(100000) Integer amount, @NotBlank String operationId,
+                     @NotNull @Min(1) Integer levelId, @NotBlank @Pattern(regexp="[a-f0-9]{64}") String contentVersion,
+                     @NotNull @Min(0) @Max(3) Integer stars) {}
 
     private final AccountService service;
     private volatile boolean ready;
@@ -63,9 +66,8 @@ class AccountController {
     }
 
     @PutMapping("/api/account/pve-stars")
-    Map<String, Object> stars(@RequestHeader(value="Authorization", required=false) String auth, @Valid @RequestBody StarUpdate data) {
-        service.saveStars(auth, data.stars());
-        return Map.of("success", true);
+    Map<String, Object> stars() {
+        throw new ApiException(403, "PVE星级仅由游戏服务结算，请完成正式对局");
     }
 
     @PostMapping("/internal/accounts/{id}/exp")
@@ -78,5 +80,12 @@ class AccountController {
     Map<String, Object> pvp(@RequestHeader(value="X-Game-Service-Key", required=false) String key, @PathVariable String id, @Valid @RequestBody PvpResult data) {
         service.requireGameService(key);
         return service.settle(id, data.amount(), data.operationId(), data.role(), data.won());
+    }
+
+    @PostMapping("/internal/accounts/{id}/pve-result")
+    Map<String, Object> pve(@RequestHeader(value="X-Game-Service-Key", required=false) String key,
+                           @PathVariable String id, @Valid @RequestBody PveResult data) {
+        service.requireGameService(key);
+        return service.settlePve(id, data.amount(), data.operationId(), data.levelId(), data.contentVersion(), data.stars());
     }
 }

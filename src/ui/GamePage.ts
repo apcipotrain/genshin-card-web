@@ -29,8 +29,8 @@ import { EquipEffectManager } from '../core/EquipEffectManager';
 import { GameFlowController } from '../core/GameFlowController';
 import { DelayedAIDriver } from '../ai/DelayedAIDriver';
 import { SkillManager } from '../core/skills/SkillManager';
-import { HeroData, ALL_HEROES, getGods, getNonGods, getHeroById, getContentCatalog, installContentCatalog, loadContentCatalog, validateContentCatalog, type ContentCatalog } from '../data/heroes';
-import { PVELevel, getLevelById, getCandidatePool, pickAIAllyHeroes, getChapterForLevel, isChapterUnlocked, savePVEStar, getPVEStarRecords } from '../data/PVELevels';
+import { HeroData, ALL_HEROES, getGods, getNonGods, getHeroById, getContentCatalog, installContentCatalog, validateContentCatalog, type ContentCatalog } from '../data/heroes';
+import { PVELevel, getLevelById, getChapterForLevel, getPVEStarRecords } from '../data/PVELevels';
 import { VoiceManager, VOICE_PLAY_EVENT, VoicePlayEventDetail } from '../audio/VoiceManager';
 import { getPVEBattleBackgrounds, PVP_BACKGROUNDS, toCssImage } from './BackgroundAssets';
 // ======================== 常量 ========================
@@ -867,6 +867,7 @@ export class GamePage {
     aiDelaySelect.addEventListener('change', () => {
       if (this.mode === 'pvp') return;
       cacheSave('aiDelay', normalizeAIDecisionDelay(aiDelaySelect.value), (d) => socketManager.emit('save_settings', d));
+      if (this.pvpOnline) socketManager.emit('pve_set_ai_delay', { aiDelayMs: normalizeAIDecisionDelay(aiDelaySelect.value) });
     });
     // 角色语音开关
     const voiceToggle = this.el.querySelector('#settings-voice-toggle')!;
@@ -915,6 +916,7 @@ export class GamePage {
   }
 
   private goBack(): void {
+    if (this.mode === 'pve' && this.pvpOnline) socketManager.emit('pve_leave', { matchId: this.roomId || undefined });
     this.cleanupGame();
     if (this.mode === 'pve') {
       router.navigate('chapters');
@@ -1172,7 +1174,7 @@ export class GamePage {
 
     this.startBGM();
 
-    if (this.mode === 'pvp' && this.roomId && state.params?.resume) {
+    if (this.roomId && state.params?.resume) {
       const snapshot = state.params.resume as any;
       this.pvpOnline = true;
       this.initPVPOnline();
@@ -1182,51 +1184,54 @@ export class GamePage {
       // PVP 联机模式：由服务器驱动游戏
       this.showPVPHeroSelect(state);
     } else {
-      // PVE 本地模式：客户端驱动游戏
-      void this.loadPVEContent(this.session);
+      // Official PVE uses the same authoritative transport as PVP.
+      this.pvpOnline = true;
+      this.initPVPOnline();
+      if (state.params?.pveSelection) this.handlePVESelection(state.params.pveSelection);
+      else void this.loadPVEContent(this.session);
     }
   }
 
   public resumePVP(snapshot: any): void {
-    this.onEnter({ page: 'game', params: { mode: 'pvp', roomId: snapshot.roomId, resume: snapshot } });
+    this.onEnter({ page: 'game', params: { mode: snapshot.mode === 'pve' ? 'pve' : 'pvp', roomId: snapshot.roomId, resume: snapshot } });
   }
 
   private async loadPVEContent(session: GameSession): Promise<void> {
+    this.roomId = '';
+    this.renderPVPSelectionStatus('正在准备挑战', '正在向服务器请求关卡与候选武将…');
+    const result = await socketManager.emitWithAck('pve_prepare', { levelId: this.levelId, aiDelayMs: getLocalAIDelayMs() });
+    if (this.session !== session || !session.active || this.gameStarted) return;
+    if (!result?.success) this.showPVESelectionError(result?.reason || '连接尚未就绪，请稍后重试。');
+  }
+
+  private showPVESelectionError(reason: string): void {
+    if (this.gameStarted) { this.showPrompt(reason); return; }
+    this.renderPVPSelectionStatus('挑战暂未就绪', reason);
+    const retry = document.createElement('button');
+    retry.type = 'button';
+    retry.className = 'btn btn-primary';
+    retry.textContent = '重新准备';
+    retry.addEventListener('click', () => { void this.loadPVEContent(this.session); }, { once: true });
+    this.heroSelectEl.querySelector('.hero-select-panel')?.append(retry);
+  }
+
+  private handlePVESelection(data: any): void {
+    if (this.mode !== 'pve' || this.gameStarted || !this.session.active) return;
+    // A late reply from a previous challenge cannot replace this match.
+    if (this.roomId && this.roomId !== data.matchId) return;
+    const catalog = validateContentCatalog(data.contentCatalog);
+    if (catalog.version !== data.contentVersion) { this.showPVESelectionError('关卡资料版本不一致，请重新准备。'); return; }
+    const level = getLevelById(data.levelId, catalog);
+    if (!level) { this.showPVESelectionError('关卡资料已更新，请返回章节。'); return; }
+    this.contentCatalog = installContentCatalog(catalog);
+    this.roomId = data.matchId;
+    this.chapterId = data.chapterId;
+    this.levelId = data.levelId;
+    this.pveLevel = level;
+    this.pvePickedHeroes = [...data.picked];
+    this.pvePickIndex = data.pickIndex;
     this.heroSelectEl.hidden = false;
-    this.heroSelectEl.replaceChildren();
-    const panel = document.createElement('section');
-    panel.className = 'hero-select-panel';
-    const message = document.createElement('p');
-    message.textContent = '正在载入本局角色与关卡资料…';
-    panel.append(message);
-    this.heroSelectEl.append(panel);
-    try {
-      const catalog = await loadContentCatalog();
-      if (this.session !== session || !session.active) return;
-      this.contentCatalog = installContentCatalog(catalog);
-      const chapter = getChapterForLevel(this.levelId, catalog);
-      this.pveLevel = getLevelById(this.levelId, catalog) ?? null;
-      if (!chapter || !this.pveLevel || (this.chapterId && this.chapterId !== chapter.id)
-          || !isChapterUnlocked(chapter, socketManager.account?.level ?? 1, catalog)) {
-        message.textContent = '该关卡尚未解锁或已更新，请返回章节重新选择。';
-        const back = document.createElement('button');
-        back.type = 'button';
-        back.textContent = '返回章节';
-        back.addEventListener('click', () => router.navigate('chapters'), { once: true });
-        panel.append(back);
-        return;
-      }
-      this.chapterId = chapter.id;
-      this.showPVEHeroSelect();
-    } catch {
-      if (this.session !== session || !session.active) return;
-      message.textContent = '角色与关卡资料暂时无法加载，请稍后重试。';
-      const retry = document.createElement('button');
-      retry.type = 'button';
-      retry.textContent = '重新加载';
-      retry.addEventListener('click', () => { void this.loadPVEContent(session); }, { once: true });
-      panel.append(retry);
-    }
+    this.showPVEPickStep(data.candidates);
   }
 
   // ======================== PVP 联机模式（服务器驱动） ========================
@@ -1272,6 +1277,7 @@ export class GamePage {
   }
 
   private renderPVPSelectionStatus(title: string, description: string, hero?: HeroData): void {
+    this.heroSelectEl.hidden = false;
     this.heroSelectEl.innerHTML = `
       <section class="hero-select-panel pvp-hero-select pvp-selection-status" aria-live="polite">
         ${hero ? `<img class="pvp-selection-portrait" src="Resources/Characters/${escapeSeatText(hero.name)}.png" alt="" onerror="this.hidden=true">` : ''}
@@ -1380,17 +1386,22 @@ export class GamePage {
       connection.dataset.state = state;
     };
     showConnection(socketManager.isConnected ? '联机中' : '连接中断', socketManager.isConnected ? 'online' : 'offline');
+    this.pvpUnsubs.push(socketManager.on('pve_hero_select', data => this.handlePVESelection(data)));
+    this.pvpUnsubs.push(socketManager.on('pve_error', data => {
+      if (this.mode === 'pve') this.showPVESelectionError(data.reason || '挑战暂不可用');
+    }));
     this.pvpUnsubs.push(socketManager.on('game_start', (data: any) => {
+      if (!this.roomId || data.roomId !== this.roomId) return;
       showConnection('联机中', 'online');
       console.log('[DEBUG:select] ★★★ game_start 收到！data:', JSON.stringify(data).substring(0, 200));
       this.handlePVPGameStart(data);
     }));
-    this.pvpUnsubs.push(socketManager.on('game_event', (data: any) => this.handlePVPGameEvent(data)));
+    this.pvpUnsubs.push(socketManager.on('game_event', (data: any) => { if (this.gameStarted) this.handlePVPGameEvent(data); }));
     this.pvpUnsubs.push(socketManager.on('game_resume_state', (data: any) => {
       if (data.roomId !== this.roomId || data.yourPlayerId !== this.pvpMyPlayerId) return;
       this.applyPVPResumeState(data);
     }));
-    this.pvpUnsubs.push(socketManager.on('prompt', (data: any) => this.handlePVPPrompt(data)));
+    this.pvpUnsubs.push(socketManager.on('prompt', (data: any) => { if (this.gameStarted) this.handlePVPPrompt(data); }));
     this.pvpUnsubs.push(socketManager.on('prompt_closed', (data: any) => this.closePVPInteraction(data.requestId)));
     this.pvpUnsubs.push(socketManager.on('__disconnected', () => {
       showConnection('连接中断', 'offline');
@@ -1401,10 +1412,10 @@ export class GamePage {
       showConnection('连接已恢复', 'returned');
       this.showPrompt('连接已恢复，正在同步原对局…');
     }));
-    this.pvpUnsubs.push(socketManager.on('game_over', (data: any) => this.handlePVPGameOver(data)));
+    this.pvpUnsubs.push(socketManager.on('game_over', (data: any) => { if (data.roomId === this.roomId) this.handlePVPGameOver(data); }));
   }
 
-  /** PVP 游戏开始：初始化玩家数据和UI */
+  /** 两种正式对局共用服务端状态与交互通道，界面仍按 mode 展示。 */
   private handlePVPGameStart(data: any): void {
     try {
       const catalog = validateContentCatalog(data.contentCatalog);
@@ -1414,6 +1425,19 @@ export class GamePage {
       this.showPrompt('本局角色资料无法加载，请返回房间后重试。');
       return;
     }
+    if (data.mode === 'pve') {
+      if (!data.pve || !getLevelById(data.pve.levelId, this.contentCatalog!)) {
+        this.showPrompt('本局关卡资料无法加载，请返回章节后重试。'); return;
+      }
+      this.mode = 'pve';
+      this.el.dataset.mode = this.mode;
+      this.chapterId = data.pve.chapterId;
+      this.levelId = data.pve.levelId;
+      this.pveLevel = getLevelById(this.levelId, this.contentCatalog!)!;
+      const chapter = getChapterForLevel(this.levelId, this.contentCatalog!);
+      this.startWallpaperCycle(getPVEBattleBackgrounds(chapter?.region || '蒙德'));
+    }
+    this.roomId = data.roomId || this.roomId;
     this.stopPVPHeroSelectTimer();
     this.closeSeatRolePicker();
     this.seatRoleMarks.clear();
@@ -1466,7 +1490,7 @@ export class GamePage {
     if (data.resumeId) {
       this.applyPVPResumeState(data);
       this.addLog('已恢复原对局，继续等待当前操作。');
-    } else this.addLog('游戏开始！PVP 联机模式');
+    } else this.addLog(this.mode === 'pve' ? '游戏开始！PVE 闯关模式' : '游戏开始！PVP 联机模式');
   }
 
   private applyPVPResumeState(data: any): void {
@@ -1506,6 +1530,7 @@ export class GamePage {
       region: p.region || '',
       gender: p.gender === 'male' ? GenderType.Male : p.gender === 'female' ? GenderType.Female : GenderType.None,
       role: p.role === 'Unknown' ? RoleType.None : (p.role as RoleType),
+      faction: p.faction,
       maxHp: p.maxHp || 4,
       hp: p.hp ?? p.maxHp ?? 4,
       handCards: (p.handCards || []).map((c: any) => this.mapServerCardToLocal(c)),
@@ -1533,7 +1558,7 @@ export class GamePage {
 
   /** 将服务器发来的 Card 数据映射为本地 Card 格式 */
   private syncPVPSharedHands(): void {
-    if (!this.skillManager || this.mode !== 'pvp') return;
+    if (!this.skillManager || !this.pvpOnline) return;
     this.skillManager.allPlayers = this.players;
     const self = this.players.find(player => player.id === this.pvpMyPlayerId);
     const partnerId = (self as any)?._sharedHandPartnerId;
@@ -1787,7 +1812,7 @@ export class GamePage {
 
   /** Preserve the server request deadline when a driver also asks to display its timer. */
   public startPVPCountdown(durationSec = HUMAN_DECISION_TIMEOUT_MS / 1000, promptType = ''): void {
-    if (this.mode === 'pvp' && this.pvpRequestId && this.countdownClock.running) return;
+    if (this.pvpOnline && this.pvpRequestId && this.countdownClock.running) return;
     this.stopPVPCountdown();
     this.countdownClock.start(Math.max(0, durationSec) * 1000);
     const isPlay = promptType === 'playCard';
@@ -1816,7 +1841,7 @@ export class GamePage {
   }
 
   public getInteractionTimeoutMs(fallbackMs: number): number {
-    return this.mode === 'pvp' && this.pvpRequestId && this.countdownClock.running
+    return this.pvpOnline && this.pvpRequestId && this.countdownClock.running
       ? this.countdownClock.remainingMs : fallbackMs;
   }
 
@@ -2043,16 +2068,19 @@ export class GamePage {
       expByPlayerId: data.expByPlayerId,
       escapedPlayerIds: data.escapedPlayerIds,
       settlementPending: data.settlementPending === true,
+      stars: data.stars,
     };
 
-    // 同步本地账号经验值（服务端已通过 addExpByAccountId 写库）
+    // 只展示服务端已经确认入库的累计经验和星级。
     if (data.expByPlayerId) {
       const myExp = data.expByPlayerId[this.pvpMyPlayerId];
-      if (myExp && myExp.totalExp > 0 && socketManager.account) {
+      if (myExp && Number.isFinite(myExp.totalExp) && socketManager.account) {
         socketManager.setAccount({
           ...socketManager.account,
           exp: myExp.totalExp,
           level: myExp.newLevel || socketManager.account.level,
+          currentLevelExp: undefined, nextLevelExp: undefined,
+          ...(data.pveStars ? { pveStars: data.pveStars } : {}),
         });
       }
     }
@@ -2073,21 +2101,11 @@ export class GamePage {
   }
 
   /** PVE闯关模式选将：支持动态人数+逐人选将+禁选池 */
-  private showPVEHeroSelect(): void {
-    const level = this.pveLevel;
-    if (!level) { this.addLog('错误：未加载关卡数据'); return; }
-    this.pvePickedHeroes = [];
-    this.pvePickIndex = 0;
-    this.heroSelectEl.hidden = false;
-    this.showPVEPickStep();
-  }
-
   /** PVE选将步骤 */
-  private showPVEPickStep(): void {
+  private showPVEPickStep(pool: string[]): void {
     const level = this.pveLevel!;
     const isMain = this.pvePickIndex === 0;
     const stepLabel = isMain ? '主将' : `副将${this.pvePickIndex}`;
-    const pool = getCandidatePool(level, this.pvePickedHeroes, this.contentCatalog ?? undefined);
     const pickedInfo = this.pvePickedHeroes.map((hid, i) => {
       const h = this.getMatchHeroById(hid); return h ? `<span style="color:gold;">${i===0?'👑':'⚔️'}${h.name}</span>` : hid;
     }).join('、') || '无';
@@ -2103,54 +2121,26 @@ export class GamePage {
       <div class="hero-select-hint">点击武将卡牌进行选择（共${candidates.length}位可选）</div></div>`;
     const container = this.heroSelectEl.querySelector('#pve-candidates')!;
     for (const hero of candidates) {
-      const card = this.createHeroCard(hero);
-      card.addEventListener('click', () => {
-        this.pvePickedHeroes.push(hero.id); this.pvePickIndex++;
-        if (this.pvePickIndex >= level.allyCount) this.finishPVEHeroSelect();
-        else this.showPVEPickStep();
+      const card = this.createHeroCard(hero, 'button') as HTMLButtonElement;
+      const session = this.session;
+      const matchId = this.roomId;
+      const pickIndex = this.pvePickIndex;
+      let submitted = false;
+      card.addEventListener('click', async () => {
+        if (submitted) return;
+        submitted = true;
+        const buttons = Array.from(container.querySelectorAll<HTMLButtonElement>('button'));
+        buttons.forEach(button => { button.disabled = true; });
+        const result = await socketManager.emitWithAck('pve_pick', { matchId, heroId: hero.id, pickIndex });
+        if (this.session !== session || !session.active || this.gameStarted || this.pvePickIndex !== pickIndex || this.roomId !== matchId) return;
+        if (!result?.success) {
+          submitted = false;
+          buttons.forEach(button => { button.disabled = false; });
+          this.showPVESelectionError(result?.reason || '选将未确认，请重新准备。');
+        }
       });
       container.appendChild(card);
     }
-  }
-
-  /** PVE选将完成 */
-  private finishPVEHeroSelect(): void {
-    const level = this.pveLevel!;
-    const allyHeroIds = this.pvePickedHeroes;
-    const enemyHeroIds = level.enemyHeroes;
-    this.humanPlayerIdx = 0;
-    const players: PlayerState[] = [];
-    let pid = 0;
-    for (let i = 0; i < allyHeroIds.length; i++) {
-      const h = this.getMatchHeroById(allyHeroIds[i])!;
-      players.push(this.makePVEPlayer(pid++, h, i===0?'你':`副将${i}`, Faction.Ally));
-    }
-    for (let i = 0; i < enemyHeroIds.length; i++) {
-      const h = this.getMatchHeroById(enemyHeroIds[i])!;
-      players.push(this.makePVEPlayer(pid++, h, h.name, Faction.Enemy));
-    }
-    this.players = players;
-    this.heroesPicked = players.map(p => this.getMatchHeroById(p.heroId)!);
-    this.heroSelectEl.hidden = true;
-
-    // PVE：入口使用新地区封面，对局内仍按章节地区轮换旧版编号背景。
-    const chapter = getChapterForLevel(this.levelId, this.contentCatalog ?? undefined);
-    if (chapter) {
-      this.startWallpaperCycle(getPVEBattleBackgrounds(chapter.region));
-      const { peacetime, battle } = this.getBgmForRegion(chapter.region);
-      this.bgmBattlePath = battle;
-      if (this.bgmAudio) { this.bgmAudio.pause(); this.bgmAudio = null; }
-      this.playPeacetimeBGM(peacetime, Date.now());
-    }
-
-    this.initGameCore();
-    this.renderBattlefield();
-    this.startGame();
-  }
-
-  /** 创建PVE玩家 */
-  private makePVEPlayer(id: number, hero: HeroData, playerName: string, faction: Faction): PlayerState {
-    return { id, playerName, heroId: hero.id, name: hero.name, region: hero.region, gender: hero.gender==='male'?GenderType.Male:GenderType.Female, role: RoleType.None, faction, maxHp: hero.maxHp, hp: hero.maxHp, handCards: [], equipZone: { [EquipmentType.None]: null, [EquipmentType.Weapon]: null, [EquipmentType.Armor]: null, [EquipmentType.OffensiveHorse]: null, [EquipmentType.DefensiveHorse]: null } as Record<EquipmentType, Card | null>, judgeZone: [], isFlipped: false, isChained: false, isDead: false, skipDrawPhase: false, skipPlayPhase: false, skipDiscardPhase: false, slashUsedCount: 0, nextSlashDamageBonus: 0, wineUsedThisTurn: false };
   }
 
   private createHeroCard(hero: HeroData, element: 'div' | 'button' = 'div'): HTMLElement {
@@ -2453,44 +2443,8 @@ export class GamePage {
       this.finishBattle();
       const winner = e.data.winner as string;
 
-      // PVE 闯关：先计算星级（在异步exp上传之前，否则return会跳过）
-      if (this.pveLevel && winner === '友方阵营') {
-        this.computeAndSavePVEStars();
-      }
+      this.session.setTimeout(() => this.showResultModal(winner), 500);
 
-      if (this.flowController) {
-        const expData = this.computeLocalPVPExp(winner);
-        // PVE 模式：本地保存经验并更新 account，确保 HomePage 实时读取
-        if (this.pveLevel) {
-          const me = this.getHumanPlayer();
-          if (me) {
-            const myExp = expData.expByPlayerId[me.id];
-            if (myExp && myExp.totalExp > 0) {
-              this.applyLocalExpFallback(myExp);
-            }
-          }
-          this.session.setTimeout(() => this.showResultModal(winner, expData), 500);
-        } else {
-          const me = this.getHumanPlayer();
-          if (me) {
-            const myExp = expData.expByPlayerId[me.id];
-            if (myExp && myExp.totalExp > 0) {
-              if (socketManager.isConnected) {
-                socketManager.emitWithAck('add_exp', { totalExp: myExp.totalExp }).then((ack: any) => {
-                  if (!session.active) return;
-                  if (ack?.success) { myExp.oldLevel = ack.oldLevel; myExp.newLevel = ack.newLevel; myExp.leveledUp = ack.leveledUp; }
-                  else { this.applyLocalExpFallback(myExp); }
-                  this.session.setTimeout(() => this.showResultModal(winner, expData), 500);
-                }).catch(() => { if (!session.active) return; this.applyLocalExpFallback(myExp); this.session.setTimeout(() => this.showResultModal(winner, expData), 500); });
-                return;
-              } else { this.applyLocalExpFallback(myExp); }
-            }
-          }
-          this.session.setTimeout(() => this.showResultModal(winner, expData), 500);
-        }
-      } else {
-        this.session.setTimeout(() => this.showResultModal(winner), 500);
-      }
     });
 
     this.eventBus.on(GameEvent.PhaseSkipped, (e) => {
@@ -3046,7 +3000,7 @@ export class GamePage {
       this.clearHighlights();
       this.actionBarEl.style.display = 'none';
       const chainMode = plan?.mode === 'chain' ? recast ? 'recast' : 'chain' : null;
-      if (sharedCard && this.mode === 'pvp') this.humanDriver?.resolveSharedHandCard(sharedCard.id, targets, chainMode);
+      if (sharedCard && this.pvpOnline) this.humanDriver?.resolveSharedHandCard(sharedCard.id, targets, chainMode);
       else if (sharedCard && state) {
         const partner = getSharedHandPartner(state, this.players, this.skillManager);
         const index = partner?.handCards.findIndex(card => card.id === sharedCard.id) ?? -1;
@@ -4303,7 +4257,7 @@ export class GamePage {
   /** 玩家换座后仍按身份标识找到本机角色。 */
   private getHumanPlayer(): PlayerState | undefined {
     if (this.pveLevel) return this.players.find(player => player.id === 0);
-    if (this.mode === 'pvp' && this.pvpMyPlayerId >= 0) return this.players.find(player => player.id === this.pvpMyPlayerId);
+    if (this.pvpOnline && this.pvpMyPlayerId >= 0) return this.players.find(player => player.id === this.pvpMyPlayerId);
     return this.players[this.humanPlayerIdx];
   }
 
@@ -5037,20 +4991,7 @@ export class GamePage {
     return bonus;
   }
 
-  /** 经验值上报到服务端 */
-  private applyLocalExpFallback(myExp: { baseExp: number; bonusExp: number; totalExp: number; oldLevel: number; newLevel: number; leveledUp: boolean; escaped: boolean }): void {
-    if (socketManager.isConnected) {
-      socketManager.emitWithAck('add_exp', { totalExp: myExp.totalExp }).then((ack: any) => {
-        if (ack?.success) {
-          myExp.oldLevel = ack.oldLevel;
-          myExp.newLevel = ack.newLevel;
-          myExp.leveledUp = ack.leveledUp;
-        }
-      }).catch(() => {});
-    }
-  }
-
-  /** 从累计经验计算等级 */
+    /** 从累计经验计算等级 */
   private calcLevelFromTotalExp(totalExp: number): number {
     let level = 1;
     let cumulative = 0;
@@ -5063,20 +5004,8 @@ export class GamePage {
     return Math.min(60, level);
   }
 
-  /** PVE 闯关：计算星级并保存 */
-  private computeAndSavePVEStars(): void {
-    if (!this.pveLevel) return;
-    const alliesAlive = this.players.filter(p => (p as any).faction === 'Ally' && !p.isDead).length;
-    const dead = this.pveLevel.allyCount - alliesAlive;
-    let stars = 1;
-    if (dead === 0) stars = 3;
-    else if (dead === 1) stars = 2;
-    savePVEStar(this.levelId, stars);
-    this.addLog(`⭐ PVE 关卡完成！获得 ${stars} 星评价（存活${alliesAlive}/${this.pveLevel.allyCount}人）`);
-  }
-
-  // ======================== 结算弹窗 ========================
-  showResultModal(winner: string, gameOverData?: { killStats?: Record<number, any>; expByPlayerId?: Record<number, any>; escapedPlayerIds?: number[]; settlementPending?: boolean }): void {
+    // ======================== 结算弹窗 ========================
+  showResultModal(winner: string, gameOverData?: { killStats?: Record<number, any>; expByPlayerId?: Record<number, any>; escapedPlayerIds?: number[]; settlementPending?: boolean; stars?: number }): void {
     const overlay = document.createElement('div');
     overlay.className = 'modal-overlay result-modal';
     const isPVP = this.mode === 'pvp';
@@ -5101,6 +5030,7 @@ export class GamePage {
 
     // 判断玩家是否属于胜利方
     const isWinner = (p: PlayerState): boolean => {
+      if (this.mode === 'pve') return p.faction === (winner === '友方阵营' ? Faction.Ally : Faction.Enemy);
       if (winFaction === 'Rebel') return p.role === 'Rebel';
       if (winFaction === 'Traitor') return p.role === 'Traitor';
       if (winFaction === 'MonarchMinister') return p.role === 'Monarch' || p.role === 'Minister';
@@ -5124,7 +5054,7 @@ export class GamePage {
 
     const isPVE = !!this.pveLevel;
     const me = this.getHumanPlayer();
-    const interrupted = winner === 'aborted' || !winFaction;
+    const interrupted = winner === 'aborted' || (!winFaction && winner !== '友方阵营' && winner !== '敌方阵营');
     const myExp = me ? expByPid[me.id] : undefined;
     const resultTitle = interrupted ? '对局未完成' : me && isWinner(me) ? '对局胜利' : '对局结束';
     const experience = myExp
@@ -5139,8 +5069,8 @@ export class GamePage {
       const pveWin = winner === '友方阵营';
       if (pveWin) {
         const records = getPVEStarRecords();
-        const stars = records[this.levelId] || 0;
-        starTitle = `<div class="result-winner" style="font-size:24px;">${'⭐'.repeat(stars)}${'☆'.repeat(3 - stars)} ${stars === 3 ? '三星通关！' : stars === 2 ? '二星通关' : '一星通关'}</div>`;
+        const stars = gameOverData?.stars ?? records[this.levelId] ?? 0;
+        starTitle = `<div class="result-winner" style="font-size:24px;">${'⭐'.repeat(stars)}${'☆'.repeat(3 - stars)} ${stars === 3 ? '三星通关！' : stars === 2 ? '二星通关' : stars === 1 ? '一星通关' : '通关'}${gameOverData?.settlementPending ? ' · 成绩待入库' : ''}</div>`;
       } else {
         starTitle = `<div class="result-winner" style="font-size:24px;color:#f44336;">💀 挑战失败</div>`;
       }
@@ -5155,7 +5085,7 @@ export class GamePage {
           ${experience ? `<strong class="pvp-result-experience">${escapeSeatText(experience)}</strong>` : ''}
         </header>` : `<div id="result-title" class="result-title win">🎉 游戏结束</div>
           ${isPVE ? starTitle : `<div class="result-winner">胜利方：${escapeSeatText(winner)}</div>`}
-          <div class="result-detail"><p>模式：PVE 闯关</p></div>`}
+          <div class="result-detail"><p>模式：PVE 闯关</p>${experience ? `<p>${escapeSeatText(experience)}</p>` : ''}</div>`}
         ${isPVP ? '<div class="pvp-result-scroll" role="region" aria-label="对局明细" tabindex="0">' : ''}
         <table class="result-table">
           <thead>
@@ -5169,7 +5099,7 @@ export class GamePage {
               const status = escaped ? '🏳️ 逃跑' : (p.isDead ? '💀 阵亡' : (playerWin ? '✅ 胜利' : '✅ 存活'));
               const isHuman = p.id === me?.id;
               const factionTag = (p as any).faction;
-              const rowClass = isPVE ? (factionTag === 'Ally' ? 'winner-row' : 'loser-row') : (escaped ? 'escaped-row' : (playerWin ? 'winner-row' : 'loser-row'));
+              const rowClass = escaped ? 'escaped-row' : playerWin ? 'winner-row' : 'loser-row';
               const ks = killStats[p.id] ?? { monarch: 0, minister: 0, rebel: 0, traitor: 0 };
               const killHtml = isPVE ? `<td>${ks.monarch + ks.minister + ks.rebel + ks.traitor}</td>` : (hasExp ? `<td>${ks.monarch}</td><td>${ks.minister}</td><td>${ks.rebel}</td><td>${ks.traitor}</td>` : '');
               const ep = expByPid[p.id];
@@ -5348,9 +5278,9 @@ export class GamePage {
 
   show(): void { this.el.classList.add('active'); }
   hide(): void {
-    const leavingRoom = this.pvpOnline && this.roomId;
+    const leavingRoom = this.pvpOnline && (this.mode === 'pve' || !!this.roomId);
     this.cleanupGame();
     this.el.classList.remove('active');
-    if (leavingRoom) socketManager.emit('leave_room');
+    if (leavingRoom) socketManager.emit(this.mode === 'pve' ? 'pve_leave' : 'leave_room', this.mode === 'pve' ? { matchId: this.roomId || undefined } : undefined);
   }
 }

@@ -13,6 +13,10 @@ export interface ExpResult {
   totalExp: number;
   leveledUp: boolean;
 }
+export interface PveExpResult extends ExpResult { pveStars: Record<number, number> }
+export interface PveSettlement {
+  accountId: string; operationId: string; levelId: number; contentVersion: string; stars: number; amount: number;
+}
 
 /** The game server owns live matches; Java is the sole writer of account data. */
 export class AccountApiClient {
@@ -79,7 +83,7 @@ export class AccountApiClient {
     return result.success;
   }
 
-  /** PVE is currently simulated in the browser; the existing reward report is retained. */
+  /** Internal administrative adjustment. No browser/socket event may forward user-supplied amounts here. */
   async addExp(token: string, amount: number, operationId = randomUUID()): Promise<ExpResult | null> {
     const account = await this.validateToken(token);
     if (!account) return null;
@@ -93,6 +97,13 @@ export class AccountApiClient {
     const result = await this.request<ExpResult>(`/internal/accounts/${encodeURIComponent(accountId)}/pvp-result`,
       'POST', { amount, role, won, operationId }, undefined, true);
     if (!result.success) throw new Error('对局结算被账号服务拒绝');
+    return result;
+  }
+
+  async settlePVE(entry: PveSettlement): Promise<PveExpResult> {
+    const { accountId, ...data } = entry;
+    const result = await this.request<PveExpResult>(`/internal/accounts/${encodeURIComponent(accountId)}/pve-result`, 'POST', data, undefined, true);
+    if (!result.success) throw new Error('PVE结算被账号服务拒绝');
     return result;
   }
 }

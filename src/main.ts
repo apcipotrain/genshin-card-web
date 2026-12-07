@@ -94,10 +94,14 @@ class App {
       socketManager.setToken(null);
     });
 
+    socketManager.on('pve_hero_select', (data: any) => {
+      if (data.resuming === true && this.currentPage !== 'game') router.navigate('game', { mode: 'pve', roomId: data.matchId, pveSelection: data });
+    });
+
     socketManager.on('game_resume', (data: any) => {
       // Re-enter in place: hiding the active GamePage would intentionally leave its room.
       if (this.currentPage === 'game') this.gamePage.resumePVP(data);
-      else router.navigate('game', { mode: 'pvp', roomId: data.roomId, resume: data });
+      else router.navigate('game', { mode: data.mode === 'pve' ? 'pve' : 'pvp', roomId: data.roomId, resume: data });
     });
     socketManager.on('session_replaced', () => {
       socketManager.releaseReplacedSession();

@@ -8,7 +8,7 @@
     "dev": "vite",
     "build": "vite build",
     "typecheck": "tsc --noEmit && tsc -p server/tsconfig.json --noEmit",
-    "test": "node --import tsx --import ./tests/setup-content.ts --test tests/GameSession.test.ts tests/BackgroundAssets.test.ts tests/ChatService.test.ts tests/AccountApiClient.test.ts tests/PvpSettlementQueue.test.ts tests/BattleInteractions.test.ts tests/EquipEffectManager.test.ts tests/GameTiming.test.ts tests/CardConversionLog.test.ts tests/SkillLogging.test.ts tests/SkillRules.test.ts tests/PvpSeating.test.ts tests/SkillCatalogBindings.test.ts tests/PvpContentVersion.test.ts tests/PvpVoiceIsolation.test.ts tests/ContentCatalog.test.ts tests/SocketContentCatalog.test.ts tests/ContentHtml.test.ts tests/LevelCatalog.test.ts tests/LevelPage.test.ts tests/DatabaseRules.test.ts tests/OptionalFurina.test.ts tests/OptionalSkillsFirst.test.ts tests/OptionalSkillsMiddle.test.ts tests/OptionalSkillsLast.test.ts tests/InevNumbers.test.ts tests/MediationAlchemy.test.ts tests/PvpVisibility.test.ts tests/PvpReconnect.test.ts tests/SharedHandPlay.test.ts tests/SkillPrivacy.test.ts",
+    "test": "node --import tsx --import ./tests/setup-content.ts --test tests/GameSession.test.ts tests/BackgroundAssets.test.ts tests/ChatService.test.ts tests/AccountApiClient.test.ts tests/PvpSettlementQueue.test.ts tests/PveSettlementQueue.test.ts tests/PveMatchService.test.ts tests/PveProgress.test.ts tests/RemotePromptValidation.test.ts tests/BattleInteractions.test.ts tests/EquipEffectManager.test.ts tests/GameTiming.test.ts tests/CardConversionLog.test.ts tests/SkillLogging.test.ts tests/SkillRules.test.ts tests/PvpSeating.test.ts tests/SkillCatalogBindings.test.ts tests/PvpContentVersion.test.ts tests/PvpVoiceIsolation.test.ts tests/ContentCatalog.test.ts tests/SocketContentCatalog.test.ts tests/ContentHtml.test.ts tests/LevelCatalog.test.ts tests/LevelPage.test.ts tests/DatabaseRules.test.ts tests/OptionalFurina.test.ts tests/OptionalSkillsFirst.test.ts tests/OptionalSkillsMiddle.test.ts tests/OptionalSkillsLast.test.ts tests/InevNumbers.test.ts tests/MediationAlchemy.test.ts tests/PvpVisibility.test.ts tests/PvpReconnect.test.ts tests/SharedHandPlay.test.ts tests/SkillPrivacy.test.ts",
     "test:skills:optional": "node --import tsx --import ./tests/setup-content.ts --test tests/OptionalFurina.test.ts tests/OptionalSkillsFirst.test.ts tests/OptionalSkillsMiddle.test.ts tests/OptionalSkillsLast.test.ts",
     "test:backend:smoke": "node scripts/smoke-backend.mjs",
     "test:content:smoke": "node --import tsx scripts/smoke-content.mjs",
@@ -25,6 +25,7 @@
     "start": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/dev.ps1",
     "content:import": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/content-import.ps1",
     "content:docs": "node scripts/content/export-docs.mjs",
+    "test:pve:smoke": "node --import tsx scripts/smoke-pve.mjs",
     "test:pvp:smoke": "node --import tsx scripts/smoke-reconnect.mjs"
   },
   "dependencies": {
